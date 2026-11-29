@@ -97,10 +97,14 @@ class PaperMonitor:
                         incident(db, f"failed_exit:{pid}", "critical", "no executable exit quote", now)
                     continue
                 sale = (f"monitor:{pid}", row["remaining"], "required_exit") if blocked == "overdue" else None
+                db.execute("SAVEPOINT monitor_position")
                 try:
                     ledger.apply_quote(db, row, quote, now, sale=sale)
                     resolve(db, f"processing:{pid}", now)
+                    db.execute("RELEASE SAVEPOINT monitor_position")
                 except ValueError as error:
+                    db.execute("ROLLBACK TO SAVEPOINT monitor_position")
+                    db.execute("RELEASE SAVEPOINT monitor_position")
                     incident(db, f"processing:{pid}", "critical", str(error), now)
                     if sale is not None:
                         incident(db, f"failed_exit:{pid}", "critical", str(error), now)

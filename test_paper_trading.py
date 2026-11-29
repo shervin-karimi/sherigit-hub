@@ -62,12 +62,92 @@ class PaperTradingTests(unittest.TestCase):
             "contract_size": 10,
             "best_bid": 99,
             "best_ask": 100,
+            "bid_volume": 100,
+            "ask_volume": 100,
             "quoted_at": self.now.isoformat(),
             "received_at": self.now.isoformat(),
             "quote_class": "provider",
             "source": "test-provider",
             **values,
         }
+
+    def test_depth_buy_rejects_overfill_without_account_change(self):
+        before = self.ledger.status()
+        with self.assertRaisesRegex(ValueError, "insufficient remaining depth"):
+            self.buy(self.quote(ask_volume=2), 3)
+        self.assertEqual(self.ledger.status(), before)
+        self.assertEqual(self.ledger.history(), [])
+
+    def test_depth_shared_across_buy_orders(self):
+        quote = self.quote(ask_volume=3)
+        self.buy(quote, 2)
+        before = self.ledger.status()
+        with self.assertRaisesRegex(ValueError, "insufficient remaining depth"):
+            self.buy(quote, 2)
+        self.assertEqual(self.ledger.status(), before)
+        self.buy(quote, 1)
+        self.assertEqual(self.ledger.status()["allocated"], 3000)
+
+    def test_depth_missing_rejects_execution(self):
+        quote = self.quote()
+        quote.pop("bid_volume")
+        quote.pop("ask_volume")
+        before = self.ledger.status()
+        with self.assertRaisesRegex(ValueError, "verified quote depth"):
+            self.buy(quote, 1)
+        self.assertEqual(self.ledger.status(), before)
+
+    def test_depth_sell_rejects_overfill(self):
+        pos = self.buy(self.quote(), 3)
+        self.now += timedelta(seconds=1)
+        quote = self.quote(bid_volume=2)
+        before = self.ledger.status()["cash"]
+        with self.assertRaisesRegex(ValueError, "insufficient remaining depth"):
+            self.sell(pos["id"], quote)
+        self.assertEqual(self.ledger.status()["cash"], before)
+        with self.ledger.transaction() as db:
+            self.assertEqual(
+                self.ledger.position(db, pos["id"])["remaining"], 3
+            )
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM paper_exits").fetchone()[0], 0
+            )
+
+    def test_depth_buy_rolls_back_after_database_failure(self):
+        quote = self.quote(ask_volume=2)
+        before = self.ledger.status()["cash"]
+        with self.ledger.transaction() as db:
+            db.execute("""
+                CREATE TRIGGER test_fail_depth_buy
+                BEFORE INSERT ON positions
+                BEGIN
+                    SELECT RAISE(ABORT, 'forced buy failure');
+                END
+            """)
+        with self.assertRaises(sqlite3.DatabaseError):
+            self.buy(quote, 2)
+        self.assertEqual(self.ledger.status()["cash"], before)
+        self.assertEqual(self.ledger.history(), [])
+        with self.ledger.transaction() as db:
+            db.execute("DROP TRIGGER test_fail_depth_buy")
+        self.buy(quote, 2)
+        self.assertEqual(self.ledger.status()["allocated"], 2000)
+
+    def test_depth_concurrent_migration(self):
+        self.path = self.path.with_name("concurrent-v1.db")
+        with closing(sqlite3.connect(self.path)) as db, db:
+            for sql in SCHEMA:
+                db.execute(sql)
+            db.execute("INSERT INTO account VALUES (1, 100000, 100000, 300)")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(
+                lambda _: self.reopen().status()["cash"], range(4)
+            ))
+        self.assertEqual(results, [100000] * 4)
+        with self.reopen().transaction() as db:
+            for table in ("paper_state", "paper_ownership",
+                          "paper_exits", "paper_quote_depth"):
+                self.assertTrue(self.ledger._has_table(db, table))
 
     def test_call_put_fill_account_and_persistent_history(self):
         call = self.buy(self.quote(), 2)
@@ -106,6 +186,7 @@ class PaperTradingTests(unittest.TestCase):
         self.now += timedelta(seconds=1)
         self.sell(first["id"], self.quote(best_bid=200, best_ask=201))
         self.assertEqual(self.ledger.status()["realized_pnl"], 6_000)
+        self.now += timedelta(seconds=1)
         with self.assertRaisesRegex(ValueError, "10%"):
             self.buy(self.quote(best_ask=101), 6)
         self.buy(self.quote(), 6)

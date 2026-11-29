@@ -90,6 +90,8 @@ class PilotTests(unittest.TestCase):
             "option_type": "CALL", "source": "independent-fixture", "quote_class": "provider",
             "best_bid": 99, "best_ask": 100, "quoted_at": self.now.isoformat(),
             "received_at": self.now.isoformat(),
+            "bid_volume": 10,
+            "ask_volume": 10,
         } | (quote_changes or {})
         updates = [{"ins_code": "202", "order_id": order, "quantity": quantity, "market": {
             "observed_at": quote["quoted_at"], "strike": 1_000, "underlying_closing_price": 1_000,

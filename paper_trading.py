@@ -116,6 +116,9 @@ def resolve(db, key, now):
     )
 
 
+from paper_depth import initialize_depth, reserve_depth
+
+
 class PaperTrading:
     def __init__(self, path=DB_PATH, clock=None, *, catalog=None, sessions=None, policy=None):
         if policy is not None and not isinstance(policy, BotPolicy):
@@ -144,20 +147,35 @@ class PaperTrading:
             if creating:
                 for statement in SCHEMA:
                     db.execute(statement)
-            if (not self._has_table(db, "paper_state") or not self._has_trade_cutoff(db)
-                    or not self._has_table(db, "paper_exits")):
+            def migration_required():
+                return (
+                    not self._has_table(db, "paper_state")
+                    or not self._has_trade_cutoff(db)
+                    or not self._has_table(db, "paper_ownership")
+                    or not self._has_table(db, "paper_exits")
+                    or not self._has_table(db, "paper_quote_depth")
+                )
+
+            if migration_required():
                 if not write:
                     db.rollback()
                     db.execute("BEGIN IMMEDIATE")
+
                 if not self._has_table(db, "account") or not self._has_table(db, "positions"):
                     raise ValueError("paper account is not initialized")
+
                 if not self._has_table(db, "paper_state"):
                     for statement in UPGRADE:
                         db.execute(statement)
+
                 if not self._has_trade_cutoff(db):
                     db.execute("ALTER TABLE positions ADD COLUMN trade_cutoff_at TEXT")
+
                 for statement in OWNERSHIP_SCHEMA:
                     db.execute(statement)
+
+                initialize_depth(db)
+
             yield db
 
     @staticmethod
@@ -244,6 +262,7 @@ class PaperTrading:
         )
         if completed < 5:
             raise ValueError("five trading sessions must be completed before entry")
+        reserve_depth(db, quote, "buy", quantity)
         at = quote.quoted_at.isoformat()
         audit = json.dumps(quote.audit(now))
         cur = db.execute(
@@ -474,6 +493,7 @@ class PaperTrading:
         cash = self._account(db)["cash"] + proceeds
         if cash > MAX_SQLITE_INT:
             raise ValueError("simulated cash would exceed the ledger's integer range")
+        reserve_depth(db, quote, "sell", quantity)
         pid = row["id"]
         remaining = row["remaining"] - quantity
         db.execute("INSERT INTO paper_exits VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (
