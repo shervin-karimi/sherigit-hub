@@ -70,12 +70,21 @@ class Proposal:
             for key in numeric_gates
         ):
             raise ValueError("verified quote and rank eligibility are required")
+        quote.require_depth()
+        for field in ("bid_volume", "ask_volume"):
+            if type(ranked[field]) is not int:
+                raise ValueError("invalid ranked depth")
+        if (ranked["bid_volume"], ranked["ask_volume"]) != (
+            quote.bid_volume, quote.ask_volume
+        ):
+            raise ValueError("rank and quote depth disagree")
         instrument = quote.instrument
         # Repeat existing quote checks, including identity, age, source and cutoff.
         Quote.parse({
             **{key: getattr(instrument, key) for key in
                ("ins_code", "symbol", "option_type", "contract_size", "source")},
             "best_bid": quote.bid, "best_ask": quote.ask, "quote_class": "provider",
+            "bid_volume": quote.bid_volume, "ask_volume": quote.ask_volume,
             "quoted_at": quote.quoted_at, "received_at": quote.received_at,
         }, now, {instrument.ins_code: instrument})
         if not instrument.matches(ranked) or (ranked["best_bid"], ranked["best_ask"]) != (quote.bid, quote.ask):
@@ -87,7 +96,7 @@ class Proposal:
         if not isinstance(evidence_ref, str) or not evidence_ref.strip() or len(evidence_ref) > 256:
             raise ValueError("a bounded provenance reference is required")
         positive_int(quantity, "quantity")
-        if quantity > positive_int(ranked.get("ask_volume"), "ask depth"):
+        if quantity > positive_int(quote.ask_volume, "ask depth"):
             raise ValueError("quantity exceeds observed ask depth")
         cost = positive_int(quote.ask * instrument.contract_size * quantity, "maximum purchase cost")
         cap = positive_int(risk.initial_equity_rials, "initial equity") * ALLOCATION_PERCENT // 100
@@ -116,7 +125,7 @@ class Proposal:
             "quote": {"source": instrument.source, "evidence_ref": evidence_ref,
                       "exchange_quoted_at_utc": quoted_at.isoformat(),
                       "received_at_utc": timestamp(quote.received_at).isoformat(),
-                      "bid_rials_per_unit": quote.bid, "ask_depth": ranked["ask_volume"],
+                      "bid_rials_per_unit": quote.bid, "ask_depth": quote.ask_volume,
                       "valid_until_utc": deadline.isoformat()},
         }
         return cls(key, canonical(payload), deadline)

@@ -31,7 +31,8 @@ class ApprovalFixture(unittest.TestCase):
         self.instrument = Instrument("123", "fixture <script>", "CALL", 100,
                                      "synthetic-test-provider", self.now + timedelta(days=30))
         self.quote = Quote(self.instrument, 99, 100, self.now - timedelta(seconds=20),
-                           self.now - timedelta(seconds=10))
+                           self.now - timedelta(seconds=10),
+                           bid_volume=7, ask_volume=6)
         self.rank = dict(ins_code="123", symbol=self.instrument.symbol, option_type="CALL",
                          contract_size=100, remaining_days=30, spread_percent=1, trade_count=50,
                          trade_volume=100, best_bid=99, best_ask=100, bid_volume=7, ask_volume=6,
@@ -142,6 +143,35 @@ class ApprovalStoreTests(ApprovalFixture):
             return self.current
         self.store.eligible = delayed_current
         self.assertEqual(self.decide(), "expired")
+
+    def test_depth_matching_rank_is_accepted(self):
+        self.assertEqual(self.build(), self.proposal)
+
+    def test_depth_rank_ask_mismatch_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "depth disagree"):
+            self.build(rank={**self.rank, "ask_volume": 100})
+
+    def test_depth_rank_bid_mismatch_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "depth disagree"):
+            self.build(rank={**self.rank, "bid_volume": 100})
+
+    def test_depth_missing_quote_is_rejected(self):
+        quote = replace(self.quote, bid_volume=None, ask_volume=None)
+        with self.assertRaisesRegex(ValueError, "verified quote depth"):
+            self.build(quote=quote)
+
+    def test_depth_float_rank_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "invalid ranked depth"):
+            self.build(rank={**self.rank, "ask_volume": 6.0})
+
+    def test_depth_quantity_above_ask_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "quantity exceeds observed ask depth"):
+            self.build(quantity=7)
+
+    def test_depth_zero_ask_is_rejected(self):
+        quote = replace(self.quote, ask_volume=0)
+        with self.assertRaises(ValueError):
+            self.build(rank={**self.rank, "ask_volume": 0}, quote=quote)
 
     def test_constraints(self):
         for params in (

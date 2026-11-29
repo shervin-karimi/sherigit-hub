@@ -34,7 +34,13 @@ def select_quotes(records, now, catalog):
             newest[code] = quote
             conflicts.discard(code)
         elif quote.quoted_at == previous.quoted_at:
-            if (quote.bid, quote.ask) != (previous.bid, previous.ask):
+            if (
+                quote.bid, quote.ask,
+                quote.bid_volume, quote.ask_volume
+            ) != (
+                previous.bid, previous.ask,
+                previous.bid_volume, previous.ask_volume
+            ):
                 conflicts.add(code)
             elif quote.received_at < previous.received_at:
                 newest[code] = quote

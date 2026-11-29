@@ -71,6 +71,99 @@ class PaperTradingTests(unittest.TestCase):
             **values,
         }
 
+    def test_depth_screening_consistency(self):
+        from paper_replay import screen_candidate
+
+        quote = self.quote(bid_volume=20, ask_volume=20)
+
+        market = {
+            "observed_at": quote["quoted_at"],
+            "strike": 1000,
+            "underlying_closing_price": 1000,
+            "trade_count": 40,
+            "trade_volume": 100,
+            "bid_volume": 20,
+            "ask_volume": 20,
+        }
+
+        _, reason = screen_candidate(
+            market, quote, self.now, self.ledger.catalog
+        )
+        self.assertIsNone(reason)
+
+        for field in ("bid_volume", "ask_volume"):
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(ValueError, "depth disagree"):
+                    screen_candidate(
+                        {**market, field: 100},
+                        quote, self.now, self.ledger.catalog
+                    )
+
+        missing = dict(quote)
+        missing.pop("bid_volume")
+        missing.pop("ask_volume")
+
+        with self.assertRaisesRegex(ValueError, "verified quote depth"):
+            screen_candidate(
+                market, missing, self.now, self.ledger.catalog
+            )
+
+    def test_depth_monitor_rejects_conflicting_ties(self):
+        from paper_monitor import select_quotes
+
+        quote = self.quote(bid_volume=20, ask_volume=20)
+
+        for field in ("bid_volume", "ask_volume"):
+            with self.subTest(field=field):
+                conflicting = {**quote, field: 100}
+
+                for records in (
+                    [quote, conflicting],
+                    [conflicting, quote],
+                ):
+                    self.assertEqual(
+                        select_quotes(
+                            records, self.now, self.ledger.catalog
+                        ),
+                        {}
+                    )
+
+    def test_depth_monitor_accepts_identical_snapshots(self):
+        from paper_monitor import select_quotes
+
+        quote = self.quote(bid_volume=20, ask_volume=20)
+
+        selected = select_quotes(
+            [quote, dict(quote)],
+            self.now,
+            self.ledger.catalog
+        )
+
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected["101"].ask_volume, 20)
+
+    def test_depth_monitor_prefers_newer_snapshot(self):
+        from paper_monitor import select_quotes
+
+        old = self.quote(ask_volume=20)
+        self.now += timedelta(seconds=1)
+        new = self.quote(ask_volume=10)
+
+        selected = select_quotes(
+            [old, new], self.now, self.ledger.catalog
+        )
+
+        self.assertEqual(selected["101"].ask_volume, 10)
+
+    def test_depth_position_rejects_conflicting_snapshot(self):
+        quote = self.quote(bid_volume=20, ask_volume=20)
+        pos = self.buy(quote, 1)
+
+        with self.assertRaisesRegex(ValueError, "conflicting depth"):
+            self.ledger.mark(
+                pos["id"], {**quote, "bid_volume": 100}
+            )
+
     def test_depth_buy_rejects_overfill_without_account_change(self):
         before = self.ledger.status()
         with self.assertRaisesRegex(ValueError, "insufficient remaining depth"):
@@ -744,7 +837,8 @@ class PaperTradingTests(unittest.TestCase):
         def quote(code, at, *, bid=99, ask=100, **fields):
             return self.quote(ins_code=code, option_type="CALL" if code == "101" else "PUT",
                               quoted_at=at.isoformat(), received_at=at.isoformat(),
-                              best_bid=bid, best_ask=ask, **fields)
+                              best_bid=bid, best_ask=ask,
+                              bid_volume=20, ask_volume=20, **fields)
 
         def screen(code, quantity, order, *, trades=40, offset=timedelta()):
             at = start + offset

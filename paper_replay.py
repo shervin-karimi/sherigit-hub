@@ -37,6 +37,11 @@ def screen_candidate(market, data, now, catalog):
         value = market[field]
         if type(value) is not int or not 0 <= value <= MAX_SQLITE_INT:
             raise ValueError(f"invalid screening field: {field}")
+    quote.require_depth()
+    if (market["bid_volume"], market["ask_volume"]) != (
+        quote.bid_volume, quote.ask_volume
+    ):
+        raise ValueError("screening and quote depth disagree")
     if instrument.last_trading_date is None:
         raise ValueError("verified final trading date is required for screening")
     remaining = (instrument.last_trading_date - quote.quoted_at.astimezone(TEHRAN).date()).days

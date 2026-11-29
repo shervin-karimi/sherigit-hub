@@ -446,6 +446,15 @@ class PaperTrading:
                           or now < timestamp(previous["processed_at"]))
         ):
             raise ValueError("clock or quote is older than the position's recorded data")
+        if (
+            previous
+            and quote.quoted_at == timestamp(row["last_quote_at"])
+            and "bid_volume" in previous
+            and "ask_volume" in previous
+            and (previous["bid_volume"], previous["ask_volume"])
+                != (quote.bid_volume, quote.ask_volume)
+        ):
+            raise ValueError("conflicting depth at same quote timestamp")
         if previous and (
             previous["source"] != quote.instrument.source or (
                 quote.quoted_at == timestamp(row["last_quote_at"])
