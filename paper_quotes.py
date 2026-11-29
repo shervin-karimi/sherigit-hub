@@ -113,6 +113,21 @@ class Quote:
     ask: int
     quoted_at: datetime
     received_at: datetime
+    bid_volume: int | None = None
+    ask_volume: int | None = None
+
+    @property
+    def has_depth(self):
+        return (
+            type(self.bid_volume) is int
+            and type(self.ask_volume) is int
+            and 0 <= self.bid_volume <= MAX_SQLITE_INT
+            and 0 <= self.ask_volume <= MAX_SQLITE_INT
+        )
+
+    def require_depth(self):
+        if not self.has_depth:
+            raise ValueError("verified quote depth is required")
 
     @classmethod
     def parse(cls, data, now, catalog):
@@ -149,7 +164,18 @@ class Quote:
         cutoff = instrument.trade_cutoff()
         if cutoff is not None and now >= cutoff:
             raise ValueError("final trading date has ended; official settlement evidence is required")
-        return cls(instrument, bid, ask, at, received)
+        volumes = []
+        for field in ("bid_volume", "ask_volume"):
+            value = data.get(field)
+            if field in data and (
+                type(value) is not int
+                or not 0 <= value <= MAX_SQLITE_INT
+            ):
+                raise ValueError(f"invalid quote depth: {field}")
+            volumes.append(value)
+        if (volumes[0] is None) != (volumes[1] is None):
+            raise ValueError("both quote depth fields are required")
+        return cls(instrument, bid, ask, at, received, *volumes)
 
     def audit(self, now):
         return {
@@ -160,4 +186,11 @@ class Quote:
             "processed_at": now.isoformat(),
             "bid": self.bid,
             "ask": self.ask,
+            **(
+                {
+                    "bid_volume": self.bid_volume,
+                    "ask_volume": self.ask_volume,
+                }
+                if self.has_depth else {}
+            ),
         }
