@@ -124,6 +124,92 @@ def observe_depth(db, quote):
     return key
 
 
+def remaining_depth(db, quote, side):
+    """Return validated remaining depth without consuming it."""
+
+    if not db.in_transaction:
+        raise RuntimeError("write transaction required")
+
+    if side not in ("buy", "sell"):
+        raise ValueError("invalid execution side")
+
+    key = observe_depth(db, quote)
+
+    row = db.execute(
+        """
+        SELECT bid_volume, ask_volume,
+               bid_used, ask_used
+        FROM paper_quote_depth
+        WHERE source = ? AND ins_code = ?
+          AND quoted_at = ?
+        """,
+        key,
+    ).fetchone()
+
+    if side == "buy":
+        return row[1] - row[3]
+
+    return row[0] - row[2]
+
+
+# Maximum spread in basis points, minimum bid/ask
+# depth ratio in percent, participation in percent.
+PARTICIPATION_TIERS = (
+    (50, 80, 30),
+    (100, 60, 20),
+    (200, 40, 10),
+    (300, 20, 5),
+)
+
+
+def participation_percent(quote):
+    """Select a deterministic participation tier."""
+
+    quote.require_depth()
+
+    bid = quote.bid
+    ask = quote.ask
+    bid_volume = quote.bid_volume
+    ask_volume = quote.ask_volume
+
+    if (
+        type(bid) is not int
+        or type(ask) is not int
+        or bid <= 0
+        or ask < bid
+        or bid_volume <= 0
+        or ask_volume <= 0
+    ):
+        return 0
+
+    # Midpoint spread in basis points, without floats.
+    spread_numerator = 20000 * (ask - bid)
+    spread_denominator = ask + bid
+
+    for max_spread, min_ratio, percent in PARTICIPATION_TIERS:
+        if (
+            spread_numerator
+            <= max_spread * spread_denominator
+            and 100 * bid_volume
+            >= min_ratio * ask_volume
+        ):
+            return percent
+
+    return 0
+
+
+def participation_buy_cap(db, quote):
+    """Return remaining cumulative participation capacity."""
+
+    remaining = remaining_depth(db, quote, "buy")
+    percent = participation_percent(quote)
+
+    used = quote.ask_volume - remaining
+    budget = quote.ask_volume * percent // 100
+
+    return max(0, min(remaining, budget - used))
+
+
 def reserve_depth(db, quote, side, quantity):
     """Reserve depth inside the caller's write transaction."""
 

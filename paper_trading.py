@@ -7,7 +7,7 @@ from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from paper_limits import BotPolicy
+from paper_limits import BotPolicy, buy_quantity_cap
 from paper_quotes import MAX_QUOTE_AGE, MAX_SQLITE_INT, TEHRAN, Instrument, Quote, positive_int, text, timestamp
 
 
@@ -116,7 +116,14 @@ def resolve(db, key, now):
     )
 
 
-from paper_depth import initialize_depth, observe_depth, reserve_depth, validate_price_only
+from paper_depth import (
+    initialize_depth,
+    observe_depth,
+    reserve_depth,
+    validate_price_only,
+    remaining_depth,
+    participation_buy_cap,
+)
 
 
 class PaperTrading:
@@ -195,7 +202,8 @@ class PaperTrading:
             )
 
     def buy(self, data, quantity, *, order_id):
-        positive_int(quantity, "quantity")
+        if quantity is not None:
+            positive_int(quantity, "quantity")
         policy = self.require_policy()
         order_id = order_key(order_id)
         digest = request_hash(data, quantity)
@@ -221,7 +229,47 @@ class PaperTrading:
                 observe_depth(db, quote)
                 db.execute("SAVEPOINT paper_buy_execution")
                 try:
-                    result = self._buy(db, quote, quantity, order_id, digest, now, account, open_trades, policy)
+                    selected_quantity = quantity
+
+                    if selected_quantity is None:
+                        for row in open_trades:
+                            if row["bot_id"] is not None:
+                                self.verify_inventory(db, row)
+
+                        allocated = sum(
+                            self._cost(row) for row in open_trades
+                        )
+                        purchased, loss = self.daily_usage(db, now)
+
+                        risk_cap = buy_quantity_cap(
+                            policy.limits,
+                            ask=quote.ask,
+                            contract_size=quote.instrument.contract_size,
+                            cash=account["cash"],
+                            initial_equity=account["initial_equity"],
+                            allocated=allocated,
+                            purchased=purchased,
+                            loss=loss,
+                        )
+
+                        liquidity_cap = participation_buy_cap(
+                            db, quote
+                        )
+
+                        selected_quantity = min(
+                            risk_cap, liquidity_cap
+                        )
+
+                        if selected_quantity <= 0:
+                            raise ValueError(
+                                "no safe automatic buy quantity"
+                            )
+
+                    result = self._buy(
+                        db, quote, selected_quantity,
+                        order_id, digest, now, account,
+                        open_trades, policy,
+                    )
                 except ValueError as failure:
                     db.execute("ROLLBACK TO SAVEPOINT paper_buy_execution")
                     db.execute("RELEASE SAVEPOINT paper_buy_execution")
@@ -284,6 +332,14 @@ class PaperTrading:
         )
         if completed < 5:
             raise ValueError("five trading sessions must be completed before entry")
+        if quantity > remaining_depth(db, quote, "buy"):
+            raise ValueError("insufficient remaining depth")
+
+        if quantity > participation_buy_cap(db, quote):
+            raise ValueError(
+                "buy participation limit exceeded"
+            )
+
         reserve_depth(db, quote, "buy", quantity)
         at = quote.quoted_at.isoformat()
         audit = json.dumps(quote.audit(now))

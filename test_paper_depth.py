@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from paper_quotes import Quote
-from paper_depth import initialize_depth, reserve_depth, validate_price_only, observe_depth
+from paper_depth import initialize_depth, reserve_depth, validate_price_only, observe_depth, remaining_depth
 
 
 @pytest.fixture
@@ -346,3 +346,206 @@ def test_concurrent_observations_preserve_latest(tmp_path, quote):
         ).fetchone()[0] == 100
     finally:
         db.close()
+
+
+def test_remaining_depth_initial(db, quote):
+    assert remaining_depth(db, quote, "buy") == 100
+    assert remaining_depth(db, quote, "sell") == 80
+    assert usage(db) == (0, 0)
+
+
+def test_remaining_depth_after_execution(db, quote):
+    reserve_depth(db, quote, "buy", 30)
+    reserve_depth(db, quote, "sell", 20)
+
+    assert remaining_depth(db, quote, "buy") == 70
+    assert remaining_depth(db, quote, "sell") == 60
+    assert usage(db) == (20, 30)
+
+
+def test_remaining_depth_exhausted(db, quote):
+    reserve_depth(db, quote, "buy", 100)
+
+    assert remaining_depth(db, quote, "buy") == 0
+    assert usage(db) == (0, 100)
+
+
+def test_remaining_depth_rejects_older(db, quote):
+    observe_depth(db, quote)
+
+    older = replace(
+        quote,
+        quoted_at=quote.quoted_at - timedelta(seconds=1),
+    )
+
+    with pytest.raises(ValueError, match="older"):
+        remaining_depth(db, older, "buy")
+
+
+def test_remaining_depth_rejects_conflict(db, quote):
+    observe_depth(db, quote)
+
+    conflicting = replace(quote, ask_volume=101)
+
+    with pytest.raises(ValueError, match="conflicting"):
+        remaining_depth(db, conflicting, "buy")
+
+    assert usage(db) == (0, 0)
+
+
+def test_remaining_depth_rejects_invalid_inputs(db, quote):
+    legacy = replace(
+        quote, bid_volume=None, ask_volume=None
+    )
+
+    with pytest.raises(ValueError, match="depth"):
+        remaining_depth(db, legacy, "buy")
+
+    with pytest.raises(ValueError, match="side"):
+        remaining_depth(db, quote, "invalid")
+
+    assert usage(db) is None
+
+    db.rollback()
+
+    with pytest.raises(RuntimeError, match="transaction"):
+        remaining_depth(db, quote, "buy")
+
+
+def test_participation_tiers(quote):
+    from paper_depth import participation_percent
+
+    cases = (
+        (999, 1000, 80, 100, 30),
+        (992, 1000, 60, 100, 20),
+        (985, 1000, 40, 100, 10),
+        (975, 1000, 20, 100, 5),
+        (960, 1000, 100, 100, 0),
+        (999, 1000, 19, 100, 0),
+        (1000, 1000, 100, 100, 30),
+    )
+
+    for bid, ask, bv, av, expected in cases:
+        snapshot = replace(
+            quote,
+            bid=bid,
+            ask=ask,
+            bid_volume=bv,
+            ask_volume=av,
+        )
+        assert participation_percent(snapshot) == expected
+
+
+def test_participation_exact_boundaries(quote):
+    from paper_depth import participation_percent
+
+    cases = (
+        (399, 401, 80, 30),
+        (398, 402, 60, 20),
+        (396, 404, 40, 10),
+        (394, 406, 20, 5),
+        (393, 407, 100, 0),
+        (399, 401, 79, 20),
+        (398, 402, 59, 10),
+        (396, 404, 39, 5),
+        (394, 406, 19, 0),
+    )
+
+    for bid, ask, bv, expected in cases:
+        snapshot = replace(
+            quote,
+            bid=bid,
+            ask=ask,
+            bid_volume=bv,
+            ask_volume=100,
+        )
+        assert participation_percent(snapshot) == expected
+
+
+def test_participation_invalid_depth(quote):
+    from paper_depth import participation_percent
+
+    for bv, av in ((0, 100), (100, 0), (0, 0)):
+        snapshot = replace(
+            quote,
+            bid_volume=bv,
+            ask_volume=av,
+        )
+        assert participation_percent(snapshot) == 0
+
+    legacy = replace(
+        quote,
+        bid_volume=None,
+        ask_volume=None,
+    )
+
+    with pytest.raises(ValueError, match="depth"):
+        participation_percent(legacy)
+
+
+def test_participation_cumulative_capacity(db, quote):
+    from paper_depth import participation_buy_cap
+
+    snapshot = replace(
+        quote,
+        bid=999,
+        ask=1000,
+        bid_volume=100,
+        ask_volume=100,
+    )
+
+    assert participation_buy_cap(db, snapshot) == 30
+    assert usage(db) == (0, 0)
+
+    reserve_depth(db, snapshot, "buy", 12)
+
+    assert participation_buy_cap(db, snapshot) == 18
+
+    reserve_depth(db, snapshot, "buy", 18)
+
+    assert participation_buy_cap(db, snapshot) == 0
+    assert usage(db) == (0, 30)
+
+
+def test_participation_rounds_down(db, quote):
+    from paper_depth import participation_buy_cap
+
+    snapshot = replace(
+        quote,
+        bid=999,
+        ask=1000,
+        bid_volume=3,
+        ask_volume=3,
+    )
+
+    assert participation_buy_cap(db, snapshot) == 0
+    assert usage(db) == (0, 0)
+
+
+def test_participation_rejects_stale_and_conflicting(db, quote):
+    from paper_depth import participation_buy_cap
+
+    snapshot = replace(
+        quote,
+        bid=999,
+        ask=1000,
+        bid_volume=100,
+        ask_volume=100,
+    )
+
+    assert participation_buy_cap(db, snapshot) == 30
+
+    older = replace(
+        snapshot,
+        quoted_at=snapshot.quoted_at - timedelta(seconds=1),
+    )
+
+    with pytest.raises(ValueError, match="older"):
+        participation_buy_cap(db, older)
+
+    conflicting = replace(snapshot, ask_volume=101)
+
+    with pytest.raises(ValueError, match="conflicting"):
+        participation_buy_cap(db, conflicting)
+
+    assert usage(db) == (0, 0)

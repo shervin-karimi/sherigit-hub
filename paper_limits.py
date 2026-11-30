@@ -22,6 +22,57 @@ class PaperLimits:
             positive_int(value, name)
 
 
+def buy_quantity_cap(
+    limits, *, ask, contract_size,
+    cash, initial_equity, allocated,
+    purchased, loss,
+):
+    """Calculate the maximum quantity allowed by paper risk limits."""
+
+    if not isinstance(limits, PaperLimits):
+        raise ValueError("verified paper limits are required")
+
+    positive_int(ask, "ask")
+    positive_int(contract_size, "contract size")
+    positive_int(initial_equity, "initial equity")
+
+    for name, value in (
+        ("cash", cash),
+        ("allocated", allocated),
+        ("purchased", purchased),
+    ):
+        if type(value) is not int or value < 0:
+            raise ValueError(f"invalid {name}")
+
+    if loss is not None and (
+        type(loss) is not int or loss < 0
+    ):
+        raise ValueError("invalid daily loss")
+
+    if loss is None or loss >= limits.max_daily_loss:
+        return 0
+
+    if ask > limits.max_buy_price:
+        return 0
+
+    unit_cost = ask * contract_size
+
+    caps = (
+        cash // unit_cost,
+        max(0, initial_equity // 10 - allocated) // unit_cost,
+        limits.max_buy_quantity,
+        limits.max_buy_value // unit_cost,
+        max(
+            0, limits.max_daily_purchase_value - purchased
+        ) // unit_cost,
+        max(
+            0, limits.max_open_exposure - allocated
+        ) // unit_cost,
+    )
+
+    return min(caps)
+
+
 @dataclass(frozen=True)
 class BotPolicy:
     bot_id: str

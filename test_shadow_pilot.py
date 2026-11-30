@@ -230,7 +230,11 @@ class PilotTests(unittest.TestCase):
     def test_paper_ledger_and_pilot_state_restore_together(self):
         self.enable_paper()
         self.report()
-        self.sign(1, entries=[("restore-entry", 1)])
+        self.sign(
+            1,
+            entries=[("restore-entry", 1)],
+            quote_changes={"best_bid": 100},
+        )
         first = self.report()
         self.assertIsNone(first["دفتر آزمایشی"]["مانع"])
         history = self.ledger.history()
@@ -297,7 +301,11 @@ class PilotTests(unittest.TestCase):
         self.assertLessEqual(generated, self.now)
         self.assertIn("already processed", self.report()["دفتر آزمایشی"]["مانع"])
         self.assertEqual(self.ledger.history(), history)
-        self.sign(2, entries=[("restore-entry-2", 1)])
+        self.sign(
+            2,
+            entries=[("restore-entry-2", 1)],
+            quote_changes={"best_bid": 100},
+        )
         self.assertIsNone(self.report()["دفتر آزمایشی"]["مانع"])
         self.assertEqual(len(self.ledger.history()), 2)
 
@@ -337,7 +345,11 @@ class PilotTests(unittest.TestCase):
 
     def test_due_position_waits_for_signed_quote_and_expires_without_settlement(self):
         self.enable_paper()
-        self.sign(1, entries=[("one", 1), ("two", 2)])
+        self.sign(
+            1,
+            entries=[("one", 1), ("two", 2)],
+            quote_changes={"best_bid": 100},
+        )
         self.report()
         self.now += timedelta(days=7)
         self.paths["feed"].unlink()

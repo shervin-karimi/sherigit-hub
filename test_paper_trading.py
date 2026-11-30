@@ -71,11 +71,178 @@ class PaperTradingTests(unittest.TestCase):
             **values,
         }
 
+    def test_smart_buy_automatic_risk_cap(self):
+        quote = self.quote(best_bid=100)
+
+        result = self.ledger.buy(
+            quote, None, order_id="auto-risk"
+        )
+
+        self.assertEqual(result["status"], "OPEN")
+        self.assertEqual(result["quantity"], 10)
+        self.assertEqual(self.ledger.status()["cash"], 90000)
+
+    def test_smart_buy_automatic_liquidity_cap(self):
+        quote = self.quote(
+            best_bid=100,
+            bid_volume=20,
+            ask_volume=20,
+        )
+
+        result = self.ledger.buy(
+            quote, None, order_id="auto-liquidity"
+        )
+
+        self.assertEqual(result["quantity"], 6)
+        self.assertEqual(self.ledger.status()["cash"], 94000)
+
+    def test_smart_buy_rejects_explicit_excess(self):
+        quote = self.quote(
+            best_bid=100,
+            bid_volume=10,
+            ask_volume=10,
+        )
+
+        before = self.ledger.status()
+
+        with self.assertRaisesRegex(
+            ValueError, "participation limit"
+        ):
+            self.ledger.buy(
+                quote, 4, order_id="explicit-excess"
+            )
+
+        self.assertEqual(self.ledger.status(), before)
+
+        result = self.ledger.buy(
+            quote, 3, order_id="explicit-valid"
+        )
+
+        self.assertEqual(result["quantity"], 3)
+
+    def test_smart_buy_zero_capacity(self):
+        quote = self.quote(
+            best_bid=100,
+            bid_volume=3,
+            ask_volume=3,
+        )
+
+        before = self.ledger.status()
+
+        with self.assertRaisesRegex(
+            ValueError, "no safe automatic buy quantity"
+        ):
+            self.ledger.buy(
+                quote, None, order_id="auto-zero"
+            )
+
+        self.assertEqual(self.ledger.status(), before)
+        self.assertEqual(len(self.ledger.history()), 0)
+
+    def test_smart_buy_idempotent(self):
+        quote = self.quote(best_bid=100)
+
+        first = self.ledger.buy(
+            quote, None, order_id="auto-repeat"
+        )
+
+        self.ledger = self.reopen()
+
+        second = self.ledger.buy(
+            quote, None, order_id="auto-repeat"
+        )
+
+        self.assertEqual(first["id"], second["id"])
+        self.assertEqual(first["quantity"], second["quantity"])
+        self.assertEqual(len(self.ledger.history()), 1)
+        self.assertEqual(self.ledger.status()["cash"], 90000)
+
+        with self.assertRaisesRegex(
+            ValueError, "different request"
+        ):
+            self.ledger.buy(
+                quote, 10, order_id="auto-repeat"
+            )
+
+    def test_smart_buy_cumulative_participation(self):
+        quote = self.quote(
+            best_bid=100,
+            bid_volume=20,
+            ask_volume=20,
+        )
+
+        self.ledger.buy(
+            quote, 2, order_id="explicit-first"
+        )
+
+        result = self.ledger.buy(
+            quote, None, order_id="auto-second"
+        )
+
+        self.assertEqual(result["quantity"], 4)
+
+        with self.assertRaisesRegex(
+            ValueError, "no safe automatic buy quantity"
+        ):
+            self.ledger.buy(
+                quote, None, order_id="auto-third"
+            )
+
+        self.assertEqual(len(self.ledger.history()), 2)
+        self.assertEqual(self.ledger.status()["cash"], 94000)
+
+    def test_smart_buy_concurrent_participation(self):
+        from threading import Barrier
+
+        quote = self.quote(
+            best_bid=100,
+            bid_volume=20,
+            ask_volume=20,
+        )
+
+        barrier = Barrier(2)
+
+        def worker(order_id):
+            ledger = self.reopen()
+            barrier.wait(timeout=10)
+
+            try:
+                result = ledger.buy(
+                    quote, None, order_id=order_id
+                )
+            except ValueError as error:
+                if str(error) != "no safe automatic buy quantity":
+                    raise
+                return 0
+
+            return result["quantity"]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            quantities = list(pool.map(
+                worker,
+                ("auto-concurrent-1", "auto-concurrent-2"),
+            ))
+
+        self.assertEqual(sorted(quantities), [0, 6])
+
+        self.ledger = self.reopen()
+
+        self.assertEqual(len(self.ledger.history()), 1)
+        self.assertEqual(self.ledger.status()["cash"], 94000)
+
+        with self.ledger.transaction() as db:
+            row = db.execute(
+                "SELECT ask_volume, ask_used "
+                "FROM paper_quote_depth"
+            ).fetchone()
+
+            self.assertEqual(tuple(row), (20, 6))
+
     def test_paused_buy_preserves_watermark(self):
         old = self.quote()
 
         self.now += timedelta(seconds=1)
-        newer = self.quote(ask_volume=2)
+        newer = self.quote(ask_volume=20)
 
         self.ledger.set_pause(True)
 
@@ -93,19 +260,19 @@ class PaperTradingTests(unittest.TestCase):
             self.buy(old, 1)
 
         with self.assertRaisesRegex(ValueError, "conflicting depth snapshot"):
-            self.buy(self.quote(ask_volume=3), 1)
+            self.buy(self.quote(ask_volume=21), 1)
 
         self.assertEqual(self.buy(newer, 2)["status"], "OPEN")
 
     def test_rejected_buy_preserves_watermark(self):
         old = self.quote()
         self.now += timedelta(seconds=1)
-        newer = self.quote(ask_volume=1)
+        newer = self.quote(best_bid=100, ask_volume=5)
 
         before = self.ledger.status()
 
         with self.assertRaisesRegex(ValueError, "insufficient remaining depth"):
-            self.buy(newer, 2)
+            self.buy(newer, 6)
 
         self.assertEqual(self.ledger.status(), before)
 
@@ -115,7 +282,7 @@ class PaperTradingTests(unittest.TestCase):
             self.buy(old, 1)
 
         with self.assertRaisesRegex(ValueError, "conflicting depth snapshot"):
-            self.buy(self.quote(ask_volume=2), 1)
+            self.buy(self.quote(best_bid=100, ask_volume=6), 1)
 
         self.assertEqual(self.ledger.status(), before)
         self.assertEqual(self.buy(newer, 1)["status"], "OPEN")
@@ -160,7 +327,7 @@ class PaperTradingTests(unittest.TestCase):
         old = self.quote()
 
         self.now += timedelta(seconds=1)
-        newer = self.quote(ask_volume=2)
+        newer = self.quote(ask_volume=20)
 
         monitor = PaperMonitor(self.ledger)
         monitor.cycle([newer])
@@ -171,7 +338,7 @@ class PaperTradingTests(unittest.TestCase):
 
         self.assertEqual(monitor.status()["data_state"], "no_valid_quotes")
 
-        monitor.cycle([self.quote(ask_volume=3)])
+        monitor.cycle([self.quote(ask_volume=21)])
 
         self.assertEqual(monitor.status()["data_state"], "no_valid_quotes")
 
@@ -181,7 +348,7 @@ class PaperTradingTests(unittest.TestCase):
             self.buy(old, 1)
 
         with self.assertRaisesRegex(ValueError, "conflicting depth snapshot"):
-            self.buy(self.quote(ask_volume=3), 1)
+            self.buy(self.quote(ask_volume=21), 1)
 
         self.assertEqual(self.buy(newer, 2)["status"], "OPEN")
 
@@ -360,10 +527,10 @@ class PaperTradingTests(unittest.TestCase):
         self.assertEqual(self.ledger.history(), [])
 
     def test_depth_shared_across_buy_orders(self):
-        quote = self.quote(ask_volume=3)
+        quote = self.quote(best_bid=100, ask_volume=10)
         self.buy(quote, 2)
         before = self.ledger.status()
-        with self.assertRaisesRegex(ValueError, "insufficient remaining depth"):
+        with self.assertRaisesRegex(ValueError, "buy participation limit exceeded"):
             self.buy(quote, 2)
         self.assertEqual(self.ledger.status(), before)
         self.buy(quote, 1)
@@ -395,7 +562,7 @@ class PaperTradingTests(unittest.TestCase):
             )
 
     def test_depth_buy_rolls_back_after_database_failure(self):
-        quote = self.quote(ask_volume=2)
+        quote = self.quote(best_bid=100, ask_volume=10)
         before = self.ledger.status()["cash"]
         with self.ledger.transaction() as db:
             db.execute("""
@@ -409,6 +576,13 @@ class PaperTradingTests(unittest.TestCase):
             self.buy(quote, 2)
         self.assertEqual(self.ledger.status()["cash"], before)
         self.assertEqual(self.ledger.history(), [])
+
+        with self.ledger.transaction() as db:
+            used = db.execute(
+                "SELECT COALESCE(SUM(ask_used), 0) "
+                "FROM paper_quote_depth"
+            ).fetchone()[0]
+            self.assertEqual(used, 0)
         with self.ledger.transaction() as db:
             db.execute("DROP TRIGGER test_fail_depth_buy")
         self.buy(quote, 2)
@@ -477,7 +651,7 @@ class PaperTradingTests(unittest.TestCase):
     def test_concurrent_monitor_and_buy_preserve_depth(self):
         from threading import Barrier
 
-        quote = self.quote(ask_volume=3)
+        quote = self.quote(best_bid=100, ask_volume=10)
         barrier = Barrier(2)
 
         def monitor():
@@ -502,7 +676,7 @@ class PaperTradingTests(unittest.TestCase):
         self.ledger = self.reopen()
 
         with self.assertRaisesRegex(
-            ValueError, "insufficient remaining depth"
+            ValueError, "buy participation limit exceeded"
         ):
             self.buy(quote, 1)
 
@@ -512,7 +686,7 @@ class PaperTradingTests(unittest.TestCase):
             ).fetchall()
 
             self.assertEqual(len(rows), 1)
-            self.assertEqual(tuple(rows[0]), (3, 3))
+            self.assertEqual(tuple(rows[0]), (10, 3))
 
         self.assertEqual(len(self.ledger.history()), 1)
         self.assertEqual(self.ledger.status()["cash"], 97000)
@@ -936,14 +1110,14 @@ class PaperTradingTests(unittest.TestCase):
 
     def test_insufficient_cash_prevents_negative_cash_even_below_allocation_cap(self):
         for _ in range(10):
-            pos = self.buy(self.quote(best_ask=1000), 1)
+            pos = self.buy(self.quote(best_bid=999, best_ask=1000), 1)
             self.now += timedelta(seconds=1)
             self.sell(pos["id"], self.quote(best_bid=90))
             self.now += timedelta(seconds=1)
         self.assertEqual(self.ledger.status()["cash"], 9_000)
         self.assertEqual(self.ledger.status()["allocated"], 0)
         with self.assertRaisesRegex(ValueError, "insufficient paper cash"):
-            self.buy(self.quote(best_ask=1000), 1)
+            self.buy(self.quote(best_bid=999, best_ask=1000), 1)
         self.assertEqual(self.ledger.status()["cash"], 9_000)
 
     def test_migration_keeps_legacy_ledger_but_does_not_trust_historical_mark(self):
@@ -1260,3 +1434,54 @@ class ScannerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_buy_quantity_cap_limits():
+    from dataclasses import replace
+    from paper_limits import PaperLimits, buy_quantity_cap
+
+    limits = PaperLimits(
+        max_buy_quantity=100,
+        max_buy_value=100000,
+        max_buy_price=10000,
+        max_daily_purchase_value=5000000,
+        max_open_exposure=100000,
+        max_sell_quantity=100,
+        max_sell_value=100000,
+        min_sell_price=1,
+        max_daily_loss=100000,
+    )
+
+    base = dict(
+        ask=100,
+        contract_size=10,
+        cash=100000,
+        initial_equity=100000,
+        allocated=0,
+        purchased=0,
+        loss=0,
+    )
+
+    cases = (
+        ("baseline", {}, {}, 10),
+        ("cash", {"cash": 2999}, {}, 2),
+        ("allocation", {"allocated": 8000}, {}, 2),
+        ("quantity", {}, {"max_buy_quantity": 3}, 3),
+        ("order value", {}, {"max_buy_value": 4500}, 4),
+        ("daily purchase", {"purchased": 4998000}, {}, 2),
+        ("exposure", {}, {"max_open_exposure": 3500}, 3),
+        ("price", {}, {"max_buy_price": 99}, 0),
+        ("loss reached", {"loss": 100000}, {}, 0),
+        ("loss unknown", {"loss": None}, {}, 0),
+        ("allocation exhausted", {"allocated": 10001}, {}, 0),
+        ("below one contract", {"cash": 999}, {}, 0),
+    )
+
+    for label, inputs, overrides, expected in cases:
+        actual = buy_quantity_cap(
+            replace(limits, **overrides),
+            **(base | inputs),
+        )
+        assert actual == expected, (
+            label, actual, expected
+        )
