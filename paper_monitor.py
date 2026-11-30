@@ -64,6 +64,9 @@ def heartbeat_lost(row, now):
     )
 
 
+from paper_depth import observe_depth
+
+
 class PaperMonitor:
     def __init__(self, ledger, interval=15):
         self.ledger = ledger
@@ -103,6 +106,18 @@ class PaperMonitor:
                         incident(db, f"failed_exit:{pid}", "critical", "no executable exit quote", now)
                     continue
                 sale = (f"monitor:{pid}", row["remaining"], "required_exit") if blocked == "overdue" else None
+                try:
+                    ledger.check_position_quote(row, quote, now)
+                    if quote.has_depth:
+                        observe_depth(db, quote)
+                    elif sale is not None:
+                        quote.require_depth()
+                except ValueError as error:
+                    incident(db, f"processing:{pid}", "critical", str(error), now)
+                    if sale is not None:
+                        incident(db, f"failed_exit:{pid}", "critical", str(error), now)
+                    continue
+
                 db.execute("SAVEPOINT monitor_position")
                 try:
                     ledger.apply_quote(db, row, quote, now, sale=sale)

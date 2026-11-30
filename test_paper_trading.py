@@ -71,6 +71,86 @@ class PaperTradingTests(unittest.TestCase):
             **values,
         }
 
+    def test_rejected_buy_preserves_watermark(self):
+        old = self.quote()
+        self.now += timedelta(seconds=1)
+        newer = self.quote(ask_volume=1)
+
+        before = self.ledger.status()
+
+        with self.assertRaisesRegex(ValueError, "insufficient remaining depth"):
+            self.buy(newer, 2)
+
+        self.assertEqual(self.ledger.status(), before)
+
+        self.ledger = self.reopen()
+
+        with self.assertRaisesRegex(ValueError, "older depth snapshot"):
+            self.buy(old, 1)
+
+        with self.assertRaisesRegex(ValueError, "conflicting depth snapshot"):
+            self.buy(self.quote(ask_volume=2), 1)
+
+        self.assertEqual(self.ledger.status(), before)
+        self.assertEqual(self.buy(newer, 1)["status"], "OPEN")
+
+    def test_rejected_sell_preserves_watermark(self):
+        pos = self.buy(self.quote(), 2)
+
+        self.now += timedelta(seconds=1)
+        old = self.quote()
+
+        self.now += timedelta(seconds=1)
+        newer = self.quote(bid_volume=1)
+
+        before = self.ledger.status()
+
+        with self.assertRaisesRegex(ValueError, "insufficient remaining depth"):
+            self.ledger.sell(
+                pos["id"], newer,
+                order_id="rejected-depth-sell", quantity=2
+            )
+
+        self.assertEqual(self.ledger.status(), before)
+
+        self.ledger = self.reopen()
+
+        with self.assertRaisesRegex(ValueError, "older depth snapshot"):
+            self.ledger.sell(
+                pos["id"], old,
+                order_id="older-depth-sell", quantity=1
+            )
+
+        self.assertEqual(self.ledger.status(), before)
+
+        self.ledger.sell(
+            pos["id"], newer,
+            order_id="valid-depth-sell", quantity=1
+        )
+
+        self.assertEqual(self.ledger.history()[0]["remaining"], 1)
+
+    def test_monitor_mark_preserves_watermark(self):
+        self.buy(self.quote(), 1)
+
+        self.now += timedelta(seconds=1)
+        old = self.quote()
+
+        self.now += timedelta(seconds=1)
+        newer = self.quote(best_bid=98)
+
+        PaperMonitor(self.ledger).cycle([newer])
+
+        self.ledger = self.reopen()
+
+        with self.assertRaisesRegex(ValueError, "older depth snapshot"):
+            self.buy(old, 1)
+
+        with self.assertRaisesRegex(ValueError, "conflicting depth snapshot"):
+            self.buy(self.quote(best_bid=97), 1)
+
+        self.assertEqual(self.buy(newer, 1)["status"], "OPEN")
+
     def test_depth_screening_consistency(self):
         from paper_replay import screen_candidate
 
@@ -282,6 +362,7 @@ class PaperTradingTests(unittest.TestCase):
         self.now += timedelta(seconds=1)
         with self.assertRaisesRegex(ValueError, "10%"):
             self.buy(self.quote(best_ask=101), 6)
+        self.now += timedelta(seconds=1)
         self.buy(self.quote(), 6)
         self.assertEqual(self.ledger.status()["allocated"], 10_000)
 
@@ -422,7 +503,7 @@ class PaperTradingTests(unittest.TestCase):
         monitor.cycle([self.quote(best_bid=90)])
         self.assertEqual(self.ledger.history()[0]["exit_price"], 90)
         with self.assertRaisesRegex(ValueError, "entry cutoff"):
-            self.buy(self.quote(), 1)
+            self.buy(self.quote(best_bid=90), 1)
 
     def test_existing_position_deadline_can_only_be_tightened(self):
         self.buy(self.quote(), 1)
@@ -804,7 +885,7 @@ class PaperTradingTests(unittest.TestCase):
         self.assertEqual(report["ظرفیت باقیماندهٔ خرید امروز"], 0)
         self.assertEqual(report["ظرفیت باقیماندهٔ زیان امروز"], 0)
         with self.assertRaisesRegex(ValueError, "daily loss"):
-            self.buy(self.quote(), 1)
+            self.buy(self.quote(best_bid=90), 1)
         self.now = datetime(2026, 11, 21, 20, 30, tzinfo=timezone.utc)
         self.assertEqual(self.buy(self.quote(), 1)["status"], "OPEN")
 

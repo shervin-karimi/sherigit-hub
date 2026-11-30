@@ -116,7 +116,7 @@ def resolve(db, key, now):
     )
 
 
-from paper_depth import initialize_depth, reserve_depth
+from paper_depth import initialize_depth, observe_depth, reserve_depth
 
 
 class PaperTrading:
@@ -218,7 +218,21 @@ class PaperTrading:
             ]
             if not any(blocked) and not self._paused(db):
                 quote = Quote.parse(data, now, self.catalog)
-                return self._buy(db, quote, quantity, order_id, digest, now, account, open_trades, policy)
+                observe_depth(db, quote)
+                db.execute("SAVEPOINT paper_buy_execution")
+                try:
+                    result = self._buy(db, quote, quantity, order_id, digest, now, account, open_trades, policy)
+                except ValueError as failure:
+                    db.execute("ROLLBACK TO SAVEPOINT paper_buy_execution")
+                    db.execute("RELEASE SAVEPOINT paper_buy_execution")
+                    execution_error = failure
+                else:
+                    db.execute("RELEASE SAVEPOINT paper_buy_execution")
+                    return result
+            else:
+                execution_error = None
+        if execution_error is not None:
+            raise execution_error
         # Commit recorded incidents even when the entry is rejected.
         if any(blocked):
             raise ValueError("exit overdue or resolve expired/unverified paper positions before buying")
@@ -336,7 +350,20 @@ class PaperTrading:
             else:
                 try:
                     quote = Quote.parse(data, now, self.catalog)
-                    self.apply_quote(db, row, quote, now, sale=sale)
+                    self.check_position_quote(row, quote, now)
+                    if quote.has_depth:
+                        observe_depth(db, quote)
+                    elif sale is not None:
+                        quote.require_depth()
+                    db.execute("SAVEPOINT paper_update_execution")
+                    try:
+                        self.apply_quote(db, row, quote, now, sale=sale)
+                    except ValueError:
+                        db.execute("ROLLBACK TO SAVEPOINT paper_update_execution")
+                        db.execute("RELEASE SAVEPOINT paper_update_execution")
+                        raise
+                    else:
+                        db.execute("RELEASE SAVEPOINT paper_update_execution")
                 except ValueError as failure:
                     error = failure
                 else:

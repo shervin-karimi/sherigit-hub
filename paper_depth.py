@@ -24,16 +24,14 @@ def initialize_depth(db):
     db.execute(SCHEMA)
 
 
-def reserve_depth(db, quote, side, quantity):
-    """Reserve depth inside the caller's write transaction."""
+def observe_depth(db, quote):
+    """Record a validated snapshot without consuming liquidity.
 
+    The caller owns the write transaction and its commit.
+    """
     if not db.in_transaction:
         raise RuntimeError("write transaction required")
 
-    if side not in ("buy", "sell"):
-        raise ValueError("invalid execution side")
-
-    quantity = positive_int(quantity, "quantity")
     quote.require_depth()
 
     source = quote.instrument.source
@@ -50,49 +48,66 @@ def reserve_depth(db, quote, side, quantity):
         quote.ask_volume,
     )
 
+    latest = db.execute(
+        """
+        SELECT MAX(quoted_at)
+        FROM paper_quote_depth
+        WHERE source = ? AND ins_code = ?
+        """,
+        (source, code),
+    ).fetchone()[0]
+
+    if latest is not None and at < latest:
+        raise ValueError("older depth snapshot")
+
+    db.execute(
+        """
+        INSERT INTO paper_quote_depth (
+            source, ins_code, quoted_at,
+            bid_price, ask_price,
+            bid_volume, ask_volume
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (
+            source, ins_code, quoted_at
+        ) DO NOTHING
+        """,
+        (*key, *snapshot),
+    )
+
+    row = db.execute(
+        """
+        SELECT bid_price, ask_price,
+               bid_volume, ask_volume
+        FROM paper_quote_depth
+        WHERE source = ? AND ins_code = ?
+          AND quoted_at = ?
+        """,
+        key,
+    ).fetchone()
+
+    if tuple(row) != snapshot:
+        raise ValueError("conflicting depth snapshot")
+
+    return key
+
+
+def reserve_depth(db, quote, side, quantity):
+    """Reserve depth inside the caller's write transaction."""
+
+    if not db.in_transaction:
+        raise RuntimeError("write transaction required")
+
+    if side not in ("buy", "sell"):
+        raise ValueError("invalid execution side")
+
+    quantity = positive_int(quantity, "quantity")
+    quote.require_depth()
+
     db.execute("SAVEPOINT reserve_quote_depth")
 
     try:
-        latest = db.execute(
-            """
-            SELECT MAX(quoted_at)
-            FROM paper_quote_depth
-            WHERE source = ? AND ins_code = ?
-            """,
-            (source, code),
-        ).fetchone()[0]
-
-        if latest is not None and at < latest:
-            raise ValueError("older depth snapshot")
-
-        db.execute(
-            """
-            INSERT INTO paper_quote_depth (
-                source, ins_code, quoted_at,
-                bid_price, ask_price,
-                bid_volume, ask_volume
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (
-                source, ins_code, quoted_at
-            ) DO NOTHING
-            """,
-            (*key, *snapshot),
-        )
-
-        row = db.execute(
-            """
-            SELECT bid_price, ask_price,
-                   bid_volume, ask_volume
-            FROM paper_quote_depth
-            WHERE source = ? AND ins_code = ?
-              AND quoted_at = ?
-            """,
-            key,
-        ).fetchone()
-
-        if tuple(row) != snapshot:
-            raise ValueError("conflicting depth snapshot")
+        key = observe_depth(db, quote)
 
         used, volume = (
             ("ask_used", "ask_volume")
