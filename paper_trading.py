@@ -116,7 +116,7 @@ def resolve(db, key, now):
     )
 
 
-from paper_depth import initialize_depth, observe_depth, reserve_depth
+from paper_depth import initialize_depth, observe_depth, reserve_depth, validate_price_only
 
 
 class PaperTrading:
@@ -230,6 +230,14 @@ class PaperTrading:
                     db.execute("RELEASE SAVEPOINT paper_buy_execution")
                     return result
             else:
+                # Observe valid depth without allowing a blocked entry.
+                try:
+                    quote = Quote.parse(data, now, self.catalog)
+                    if quote.has_depth:
+                        observe_depth(db, quote)
+                except ValueError:
+                    # Preserve the existing entry-block rejection reason.
+                    pass
                 execution_error = None
         if execution_error is not None:
             raise execution_error
@@ -355,6 +363,8 @@ class PaperTrading:
                         observe_depth(db, quote)
                     elif sale is not None:
                         quote.require_depth()
+                    else:
+                        validate_price_only(db, quote)
                     db.execute("SAVEPOINT paper_update_execution")
                     try:
                         self.apply_quote(db, row, quote, now, sale=sale)

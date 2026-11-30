@@ -24,6 +24,38 @@ def initialize_depth(db):
     db.execute(SCHEMA)
 
 
+def validate_price_only(db, quote):
+    """Validate a legacy mark against the latest recorded depth."""
+    if not db.in_transaction:
+        raise RuntimeError("write transaction required")
+
+    at = timestamp(quote.quoted_at).isoformat(
+        timespec="microseconds"
+    )
+
+    latest = db.execute(
+        """
+        SELECT quoted_at, bid_price, ask_price
+        FROM paper_quote_depth
+        WHERE source = ? AND ins_code = ?
+        ORDER BY quoted_at DESC
+        LIMIT 1
+        """,
+        (quote.instrument.source, quote.instrument.ins_code),
+    ).fetchone()
+
+    if latest is None:
+        return
+
+    if at < latest[0]:
+        raise ValueError("older depth snapshot")
+
+    if at == latest[0] and (
+        quote.bid, quote.ask
+    ) != (latest[1], latest[2]):
+        raise ValueError("conflicting prices at depth timestamp")
+
+
 def observe_depth(db, quote):
     """Record a validated snapshot without consuming liquidity.
 

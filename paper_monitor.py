@@ -64,7 +64,7 @@ def heartbeat_lost(row, now):
     )
 
 
-from paper_depth import observe_depth
+from paper_depth import observe_depth, validate_price_only
 
 
 class PaperMonitor:
@@ -84,6 +84,19 @@ class PaperMonitor:
                          f"monitor heartbeat interrupted; previous: {previous['heartbeat_at']}", now)
                 resolve(db, "heartbeat_gap", now)
             quotes = select_quotes(records, now, ledger.catalog)
+            rejected_depth = {}
+
+            # Observe market depth independently of open positions.
+            for code, quote in list(quotes.items()):
+                try:
+                    if quote.has_depth:
+                        observe_depth(db, quote)
+                    else:
+                        validate_price_only(db, quote)
+                except ValueError as error:
+                    rejected_depth[code] = str(error)
+                    del quotes[code]
+
             state = "available" if quotes else "unavailable" if records is None else "no_valid_quotes"
             if quotes:
                 resolve(db, "feed", now)
@@ -99,7 +112,15 @@ class PaperMonitor:
                     if ledger.due(row, now):
                         incident(db, f"failed_exit:{pid}", "critical", blocked, now)
                     continue
-                quote = quotes.get(row["ins_code"])
+                code = row["ins_code"]
+                if code in rejected_depth:
+                    error = rejected_depth[code]
+                    incident(db, f"processing:{pid}", "critical", error, now)
+                    if blocked == "overdue":
+                        incident(db, f"failed_exit:{pid}", "critical", error, now)
+                    continue
+
+                quote = quotes.get(code)
                 if quote is None:
                     incident(db, f"quote:{pid}", "warning", "quote missing, stale or unsafe", now)
                     if blocked == "overdue":
@@ -108,9 +129,7 @@ class PaperMonitor:
                 sale = (f"monitor:{pid}", row["remaining"], "required_exit") if blocked == "overdue" else None
                 try:
                     ledger.check_position_quote(row, quote, now)
-                    if quote.has_depth:
-                        observe_depth(db, quote)
-                    elif sale is not None:
+                    if sale is not None:
                         quote.require_depth()
                 except ValueError as error:
                     incident(db, f"processing:{pid}", "critical", str(error), now)

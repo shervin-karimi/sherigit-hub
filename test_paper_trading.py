@@ -71,6 +71,32 @@ class PaperTradingTests(unittest.TestCase):
             **values,
         }
 
+    def test_paused_buy_preserves_watermark(self):
+        old = self.quote()
+
+        self.now += timedelta(seconds=1)
+        newer = self.quote(ask_volume=2)
+
+        self.ledger.set_pause(True)
+
+        before = self.ledger.status()
+
+        with self.assertRaisesRegex(ValueError, "paused"):
+            self.buy(newer, 1)
+
+        self.assertEqual(self.ledger.status(), before)
+
+        self.ledger = self.reopen()
+        self.ledger.set_pause(False)
+
+        with self.assertRaisesRegex(ValueError, "older depth snapshot"):
+            self.buy(old, 1)
+
+        with self.assertRaisesRegex(ValueError, "conflicting depth snapshot"):
+            self.buy(self.quote(ask_volume=3), 1)
+
+        self.assertEqual(self.buy(newer, 2)["status"], "OPEN")
+
     def test_rejected_buy_preserves_watermark(self):
         old = self.quote()
         self.now += timedelta(seconds=1)
@@ -129,6 +155,88 @@ class PaperTradingTests(unittest.TestCase):
         )
 
         self.assertEqual(self.ledger.history()[0]["remaining"], 1)
+
+    def test_monitor_observes_depth_without_positions(self):
+        old = self.quote()
+
+        self.now += timedelta(seconds=1)
+        newer = self.quote(ask_volume=2)
+
+        monitor = PaperMonitor(self.ledger)
+        monitor.cycle([newer])
+
+        self.assertEqual(monitor.status()["data_state"], "available")
+
+        monitor.cycle([old])
+
+        self.assertEqual(monitor.status()["data_state"], "no_valid_quotes")
+
+        monitor.cycle([self.quote(ask_volume=3)])
+
+        self.assertEqual(monitor.status()["data_state"], "no_valid_quotes")
+
+        self.ledger = self.reopen()
+
+        with self.assertRaisesRegex(ValueError, "older depth snapshot"):
+            self.buy(old, 1)
+
+        with self.assertRaisesRegex(ValueError, "conflicting depth snapshot"):
+            self.buy(self.quote(ask_volume=3), 1)
+
+        self.assertEqual(self.buy(newer, 2)["status"], "OPEN")
+
+    def test_price_only_mark_respects_global_depth(self):
+        pos = self.buy(self.quote(), 1)
+
+        self.now += timedelta(seconds=1)
+        old = self.quote()
+
+        self.now += timedelta(seconds=1)
+        newer = self.quote(best_bid=98)
+
+        self.ledger.set_pause(True)
+
+        with self.assertRaisesRegex(ValueError, "paused"):
+            self.buy(newer, 1)
+
+        self.ledger.set_pause(False)
+
+        def price_only(data):
+            return {
+                key: value for key, value in data.items()
+                if key not in ("bid_volume", "ask_volume")
+            }
+
+        with self.assertRaisesRegex(ValueError, "older depth snapshot"):
+            self.ledger.mark(pos["id"], price_only(old))
+
+        conflicting = price_only(self.quote(best_bid=97))
+
+        with self.assertRaisesRegex(ValueError, "conflicting prices"):
+            self.ledger.mark(pos["id"], conflicting)
+
+        monitor = PaperMonitor(self.ledger)
+        monitor.cycle([price_only(old)])
+
+        self.assertEqual(
+            monitor.status()["data_state"], "no_valid_quotes"
+        )
+
+        monitor.cycle([conflicting])
+
+        self.assertEqual(
+            monitor.status()["data_state"], "no_valid_quotes"
+        )
+
+        self.ledger.mark(pos["id"], price_only(newer))
+
+        self.now += timedelta(seconds=1)
+        latest = price_only(self.quote(best_bid=97))
+
+        self.ledger.mark(pos["id"], latest)
+
+        with self.assertRaisesRegex(ValueError, "depth"):
+            self.sell(pos["id"], latest)
 
     def test_monitor_mark_preserves_watermark(self):
         self.buy(self.quote(), 1)
@@ -365,6 +473,82 @@ class PaperTradingTests(unittest.TestCase):
         self.now += timedelta(seconds=1)
         self.buy(self.quote(), 6)
         self.assertEqual(self.ledger.status()["allocated"], 10_000)
+
+    def test_concurrent_monitor_and_buy_preserve_depth(self):
+        from threading import Barrier
+
+        quote = self.quote(ask_volume=3)
+        barrier = Barrier(2)
+
+        def monitor():
+            barrier.wait(timeout=10)
+            PaperMonitor(self.reopen()).cycle([quote])
+
+        def buy():
+            barrier.wait(timeout=10)
+            return self.reopen().buy(
+                quote, 3, order_id="concurrent-monitor-buy"
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            observation = pool.submit(monitor)
+            execution = pool.submit(buy)
+
+            observation.result(timeout=15)
+            result = execution.result(timeout=15)
+
+        self.assertEqual(result["status"], "OPEN")
+
+        self.ledger = self.reopen()
+
+        with self.assertRaisesRegex(
+            ValueError, "insufficient remaining depth"
+        ):
+            self.buy(quote, 1)
+
+        with self.ledger.transaction() as db:
+            rows = db.execute(
+                "SELECT ask_volume, ask_used FROM paper_quote_depth"
+            ).fetchall()
+
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(tuple(rows[0]), (3, 3))
+
+        self.assertEqual(len(self.ledger.history()), 1)
+        self.assertEqual(self.ledger.status()["cash"], 97000)
+
+    def test_blocked_buy_preserves_watermark(self):
+        self.buy(self.quote(), 1)
+
+        self.now += timedelta(days=7, seconds=1)
+        old = self.quote()
+
+        self.now += timedelta(seconds=1)
+        newer = self.quote(ask_volume=2)
+
+        with self.assertRaisesRegex(ValueError, "exit overdue"):
+            self.buy(newer, 1)
+
+        self.ledger = self.reopen()
+
+        with self.ledger.transaction() as db:
+            row = db.execute(
+                """
+                SELECT ask_volume, ask_used
+                FROM paper_quote_depth
+                WHERE ins_code = ?
+                ORDER BY quoted_at DESC
+                LIMIT 1
+                """,
+                ("101",),
+            ).fetchone()
+
+            self.assertEqual(tuple(row), (2, 0))
+
+        with self.assertRaisesRegex(ValueError, "older depth snapshot"):
+            self.ledger.mark(1, old)
+
+        self.assertEqual(len(self.ledger.history()), 1)
 
     def test_concurrent_buys_cannot_exceed_cap(self):
         def buy():
