@@ -150,6 +150,10 @@ use the `PAPER_TRADING.md` schema. Each entry has `ins_code`, `market` (the
 replay screening object), `quantity` and a stable unique `order_id`. Quotes
 must match the catalog and the present Tehran session. The pilot applies
 normal freshness, entry, quantity, capital, stop-loss, exit and expiry rules.
+Set `quantity` to a positive integer for an exact quantity or to JSON `null`
+to request automatic sizing from the remaining quote liquidity and the paper
+risk limits. The field is required and covered by the signature in both modes.
+If the calculated quantity is zero, the pilot reports a rejected entry.
 The public scanner submits no entry instructions. The pilot cannot settle or
 send orders to a broker.
 

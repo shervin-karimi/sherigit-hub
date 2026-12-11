@@ -85,7 +85,9 @@ def signed_batch(feed, key_path, now, catalog):
             raise ValueError("invalid signed entry instruction")
         code = text(entry["ins_code"], "signed entry instrument")
         order = text(entry["order_id"], "signed entry order ID")
-        positive_int(entry["quantity"], "signed entry quantity")
+        quantity = entry["quantity"]
+        if quantity is not None:
+            positive_int(quantity, "signed entry quantity")
         if code not in quotes or order in orders:
             raise ValueError("signed entry has no matching quote or repeats an order ID")
         orders.add(order)

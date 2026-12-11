@@ -330,7 +330,7 @@ class PilotTests(unittest.TestCase):
         envelope = pilot.private_json(self.paths["feed"])
         self.write(self.paths["feed"], dict(envelope, hmac_sha256="0" * 64))
         self.assertIn("signature", self.report()["دفتر آزمایشی"]["مانع"])
-        self.sign(1, entries=[("rejected", 1)], quote_changes={
+        self.sign(1, entries=[("rejected", None)], quote_changes={
             "quoted_at": (self.now - timedelta(minutes=6)).isoformat()
         })
         self.assertIn("stale quote", self.report()["دفتر آزمایشی"]["مانع"])
@@ -343,14 +343,33 @@ class PilotTests(unittest.TestCase):
         self.sign(1, entries=[("off-session", 1)])
         self.assertIn("current Tehran session", self.report()["دفتر آزمایشی"]["مانع"])
 
+    def test_signed_entry_requires_quantity_and_rejects_non_integer_values(self):
+        self.enable_paper()
+        for quantity in (0, True, "auto"):
+            with self.subTest(quantity=quantity):
+                self.sign(1, entries=[("invalid-quantity", quantity)])
+                self.assertIn("signed entry quantity", self.report()["دفتر آزمایشی"]["مانع"])
+
+        envelope = pilot.private_json(self.paths["feed"])
+        payload = envelope["payload"]
+        del payload["entries"][0]["quantity"]
+        envelope["hmac_sha256"] = hmac.digest(self.key, collector.json_bytes(payload), "sha256").hex()
+        self.write(self.paths["feed"], envelope)
+        self.assertIn("invalid signed entry instruction", self.report()["دفتر آزمایشی"]["مانع"])
+        self.assertEqual(self.ledger.history(), [])
+
     def test_due_position_waits_for_signed_quote_and_expires_without_settlement(self):
         self.enable_paper()
         self.sign(
             1,
-            entries=[("one", 1), ("two", 2)],
+            entries=[("one", 1), ("two", None), ("no-capacity", None)],
             quote_changes={"best_bid": 100},
         )
-        self.report()
+        report = self.report()["دفتر آزمایشی"]
+        self.assertEqual([p["تعداد باقی‌مانده"] for p in report["موقعیت‌های ربات"]], [1, 2])
+        self.assertEqual(report["ورودهای ردشده"], [
+            {"سفارش": "no-capacity", "علت": "no safe automatic buy quantity"},
+        ])
         self.now += timedelta(days=7)
         self.paths["feed"].unlink()
         report = self.report()["دفتر آزمایشی"]
@@ -358,7 +377,8 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(len([row for row in report["هشدارهای بحرانی دفتر"]
                               if row["incident_key"].startswith("failed_exit:")]), 2)
         self.sign(2)
-        self.report()
+        report = self.report()["دفتر آزمایشی"]
+        self.assertEqual([fill["تعداد"] for fill in report["خروج‌های آزمایشی امروز"]], [1])
         one, two = self.ledger.history()
         self.assertEqual((one["status"], two["status"], two["remaining"]), ("CLOSED", "EXIT_PENDING", 2))
         self.now = datetime(2026, 12, 22, 6, tzinfo=timezone.utc)
@@ -383,7 +403,8 @@ class PilotTests(unittest.TestCase):
 
     def test_restart_after_fill_before_watermark_does_not_duplicate_order(self):
         self.enable_paper()
-        self.sign(2, entries=[("idempotent", 1)])
+        quote_changes = {"best_bid": 100}
+        self.sign(2, entries=[("idempotent", None)], quote_changes=quote_changes)
         atomic = pilot.atomic_json
 
         def crash(path, data):
@@ -393,12 +414,14 @@ class PilotTests(unittest.TestCase):
 
         with patch("shadow_pilot.atomic_json", side_effect=crash), self.assertRaisesRegex(OSError, "power loss"):
             self.report()
-        self.assertEqual(len(self.ledger.history()), 1)
+        fills = self.ledger.history()
+        self.assertEqual([fill["quantity"] for fill in fills], [2])
         self.sign(1, entries=[("older", 1)])
         self.assertIn("older", self.report()["دفتر آزمایشی"]["مانع"])
-        self.sign(2, entries=[("idempotent", 1)])
-        self.report()
-        self.assertEqual(len(self.ledger.history()), 1)
+        self.sign(2, entries=[("idempotent", None)], quote_changes=quote_changes)
+        report = self.report()["دفتر آزمایشی"]
+        self.assertEqual(report["ورودهای ردشده"], [])
+        self.assertEqual(self.ledger.history(), fills)
         self.assertEqual(pilot.load_state(self.output / "state.json")["last_sequence"], 2)
 
     def test_paper_clock_is_rechecked_after_scan_before_a_fill(self):
