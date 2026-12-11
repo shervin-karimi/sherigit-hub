@@ -4,8 +4,10 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from html import unescape
 from http.client import HTTPConnection
 from io import StringIO
+import json
 from os import stat_result
 from pathlib import Path
 import re
@@ -279,6 +281,63 @@ class DashboardHTTPTests(ApprovalFixture):
                          data=urlencode(self.preflight_form() | (updates or {})) if data is None else data,
                          headers={"Content-Type": "application/x-www-form-urlencoded",
                                   "Origin": self.server.origin, **(headers or {})})
+
+    def test_market_summary_exports_archive_facts_and_omits_private_data(self):
+        summary_path = dashboard.MARKET_SUMMARY
+        self.assertIn(f'href="{summary_path}"', self.http("GET", "/")[2])
+        call = dict(option_type="CALL", two_sided=True, candidate_eligible=True, trade_volume=50,
+                    underlying_code="321", underlying_symbol="خودرو", underlying_closing_price=1500,
+                    trade_count=14)
+        put = dict(call, option_type="PUT", two_sided=False, candidate_eligible=False, trade_volume=None,
+                   underlying_closing_price=1600, trade_count=9)
+        other = dict(call, underlying_code="456", underlying_symbol="</textarea><script>", trade_count=1)
+        self.cache_contracts({"1": call, "2": put, "3": other})
+        report, _ = self.server.cache.get()
+        report["days"]["2026-01-01"]["capture_id"] = "manual:1"
+        index_path = self.db.with_name("indices.json")
+        index_path.write_text(json.dumps({
+            "status": "موفق", "fetched_at": "2026-01-01T10:35:00+03:30",
+            "indices": {
+                "شاخص کل": {"event_date": 20260101, "index_value": 100, "change_percent": -1.5},
+                "شاخص کل هم‌وزن": {"event_date": 20251231, "index_value": 200, "change_percent": 2},
+            },
+        }), encoding="utf-8")
+        with patch.object(dashboard, "MARKET_INDEX_SNAPSHOT", index_path), \
+                patch.object(self.store, "recent", side_effect=AssertionError("private approvals accessed")):
+            status, headers, html = self.http("GET", summary_path)
+        self.assertEqual(status, 200)
+        self.assertIn("script-src 'sha256-", headers["Content-Security-Policy"])
+        self.assertNotIn("connect-src", headers["Content-Security-Policy"])
+        self.assertIn('id="copy-market-summary"', html)
+        text = unescape(re.search(r'<textarea[^>]*>(.*?)</textarea>', html, re.S)[1])
+        self.assertIn("کدال", text)
+        payload = json.loads(text.split("دادهٔ آرشیوی (JSON)\n")[1])
+        self.assertEqual(payload["http_received_at_tehran"], "2026-01-01T10:30:00+03:30")
+        self.assertFalse(payload["exchange_quote_time_verified"])
+        self.assertEqual(payload["options_by_side"]["CALL"]["reported_volume_total"], 100)
+        self.assertIsNone(payload["options_by_side"]["PUT"]["reported_volume_total"])
+        first, second = payload["top_underlyings_by_reported_option_trades"]
+        self.assertEqual((first["symbol"], first["reported_option_trade_count"]), ("خودرو", 23))
+        self.assertIsNone(first["reported_closing_price_raw"])
+        self.assertIsNone(second["symbol"])
+        self.assertEqual(payload["same_date_market_indices_separate_snapshot"]["indices"], {
+            "شاخص کل": {"index_value": 100, "reported_change_pct": -1.5},
+        })
+        self.assertNotIn("fixture <script>", text)
+
+    def test_market_summary_rejects_bad_archive_time_and_cross_origin(self):
+        path = dashboard.MARKET_SUMMARY
+        status, headers, html = self.http("GET", path)
+        self.assertEqual(status, 503)
+        self.assertNotIn("script-src", headers["Content-Security-Policy"])
+        self.assertNotIn("copy-market-summary", html)
+        self.cache_contracts(failed=True)
+        self.assertEqual(self.http("GET", path)[0], 503)
+        self.cache_contracts()
+        self.now -= timedelta(hours=6)
+        self.assertEqual(self.http("GET", path)[0], 503)
+        self.assertEqual(self.http("GET", path, headers={"Sec-Fetch-Site": "cross-site"})[0], 403)
+        self.assertEqual(self.http("GET", path + "?q=1")[0], 400)
 
     def test_preflight_navigation_and_exact_rial_calculation(self):
         self.assertIn('href="/preflight"', self.http("GET", "/")[2])

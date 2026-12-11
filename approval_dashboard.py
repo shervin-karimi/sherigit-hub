@@ -1,7 +1,9 @@
 """Persian localhost dashboard for archived TSE/IFB observations and research review."""
 
 import argparse
+from base64 import b64encode
 from datetime import date, datetime
+from hashlib import sha256
 from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -27,6 +29,26 @@ DB = watch.ROOT / "data/approval-dashboard/approvals.sqlite3"
 REVIEW = re.compile(r"/review/([0-9a-f]{32})")
 PREFLIGHT = "/preflight"
 COMBINED_RESEARCH = "/research/combined"
+MARKET_SUMMARY = "/research/market-summary"
+MARKET_SUMMARY_TITLE = "خلاصه وضعیت بازار برای ChatGPT"
+MARKET_INDEX_SNAPSHOT = watch.ROOT / "data/market_indices.json"
+MARKET_SUMMARY_SCRIPT = """
+const button = document.getElementById('copy-market-summary');
+const summary = document.getElementById('market-summary-text');
+const status = document.getElementById('market-summary-status');
+button.hidden = false;
+button.addEventListener('click', async () => {
+    try {
+        await navigator.clipboard.writeText(summary.value);
+        status.textContent = 'خلاصه کپی شد. حالا در ChatGPT بچسبانید.';
+    } catch {
+        summary.focus();
+        summary.select();
+        status.textContent = 'متن انتخاب شد. از گزینهٔ کپی دستگاه استفاده کنید.';
+    }
+});
+"""
+MARKET_SUMMARY_SCRIPT_HASH = b64encode(sha256(MARKET_SUMMARY_SCRIPT.encode()).digest()).decode()
 MAX_FORM = 1024
 PREFLIGHT_MAX_FORM = 2048
 PREFLIGHT_LOSS_PERCENT = 2
@@ -576,7 +598,8 @@ def combined_page(report, query):
                    f'اختیار با هویت یکتا: {shown(counts["identified_unique_contracts"])} · '
                    f'یافتهٔ تشخیصی: {shown(len(report["diagnostics"]))}</p>'
                    + reasons("کدهای تشخیصی ثبت", counts["diagnostics_by_reason"], {}))
-    header = (f'<p><a href="/">بازگشت به مشاهدات آرشیوی</a></p>{COMBINED_WARNING}'
+    header = (f'<nav class="pager"><a href="/">بازگشت به مشاهدات آرشیوی</a>'
+              f'<a href="{MARKET_SUMMARY}">{MARKET_SUMMARY_TITLE}</a></nav>{COMBINED_WARNING}'
               f'<p>ثبت ثابت {raw(capture["capture_id"])} · دریافت HTTP در تهران (نه زمان بورس): '
               f'{display_receipt(capture["receipt_tehran"])}؛ زمان مظنه: {ltr("UNKNOWN")}</p>{totals}{diagnostics}'
               '<details><summary>منشأ، یکپارچگی و محدودیت‌ها</summary>' + fields([
@@ -693,7 +716,9 @@ def home(store, observations, archive_failed, now, *, report=None, query=None):
         research_html = (f'<p>آخرین دریافت HTTP (تهران): {display_receipt(latest["receipt_tehran"])} (میلادی)</p>{clock_note}'
                          + candidate_section(latest, comparison, query or research.Query())
                          + comparison_section(comparison))
-    return page("داشبورد تأیید انسانی", f"""<p><a href="{PREFLIGHT}">بررسی پیش از سفارش</a> — برآورد دستی، فقط‌خواندنی</p>
+    return page("داشبورد تأیید انسانی", f"""<nav class="pager" aria-label="ابزارهای پژوهش">
+ <a href="{MARKET_SUMMARY}">{MARKET_SUMMARY_TITLE}</a>
+ <a href="{PREFLIGHT}">بررسی پیش از سفارش</a></nav>
  <h2>مشاهدات آرشیوی TSE/IFB</h2>
  <p><a href="{COMBINED_RESEARCH}">پژوهش کل بازار برای ثبت آرشیوی {h(research.COMBINED_CAPTURE)}</a></p>
 <p>دریافت HTTP از TSETMC زمان مظنهٔ بورس نیست. زمان و توالی دفتر سفارش نامعلوم‌اند.
@@ -704,6 +729,32 @@ def home(store, observations, archive_failed, now, *, report=None, query=None):
 <section><details><summary>تاریخچهٔ درخواست‌ها</summary>
 {'<ul>' + ''.join(history) + '</ul>' if history else 'درخواستی ثبت نشده است.'}</details></section>
 <section><h2>تاریخچهٔ مشاهدات</h2>{archive_note}{''.join(archived)}</section>""")
+
+
+def market_summary_page(summary):
+    back = '<p><a href="/">بازگشت به داشبورد</a></p>'
+    if summary is None:
+        return page(MARKET_SUMMARY_TITLE, back + '<p>ثبت معتبر آرشیوی برای ساخت خلاصه در دسترس نیست.</p>')
+
+    prompt = """این خلاصهٔ پژوهشی بازار اختیار معاملهٔ ایران را به فارسی تحلیل کن.
+۱. ابتدا تاریخ داده، پوشش، کیفیت نقدشوندگی و محدودیت‌ها را خلاصه کن. زمان دریافت HTTP را زمان مظنه فرض نکن و دادهٔ قدیمی را به امروز نسبت نده.
+۲. فعالیت CALL و PUT و دارایی‌های پایه را تفسیر کن. حجم اختیار به‌تنهایی جهت بازار را تعیین نمی‌کند. قیمت‌های خام را بدون تأیید واحد به ریال یا تومان تبدیل نکن. شاخص‌ها از ثبت جداگانه‌اند.
+۳. برای حداکثر سه پایهٔ مرتبط، در صورت دسترسی به وب، آخرین صورت‌های مالی و اطلاعیه‌های کدال و عوامل صنعت، نرخ ارز و نرخ بهره را با تاریخ و منبع بررسی کن. رویدادهای بعد از تاریخ ثبت را جدا بیاور.
+۴. مشاهدات، فرض‌ها و داده‌های ناموجود را مشخص کن. اگر شواهد کافی بود، سناریوهای مثبت، پایه و منفی را با عوامل تأیید یا ردشان توضیح بده. برای داده‌های غایب عدد نساز و سیگنال سفارش صادر نکن.
+
+دادهٔ آرشیوی (JSON)
+"""
+    text = prompt + json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False)
+    return page(MARKET_SUMMARY_TITLE, back + f"""<section>
+<p>خلاصهٔ آخرین ثبت آرشیوی · تاریخ دریافت به وقت تهران {display_date(summary['archive_date_tehran'])}</p>
+<p>متن را کپی کنید و در گفت‌وگوی ChatGPT بچسبانید.</p>
+<label for="market-summary-text">متن آمادهٔ ارسال</label>
+<textarea id="market-summary-text" readonly rows="17" dir="rtl">{h(text)}</textarea>
+<button id="copy-market-summary" type="button" hidden>کپی خلاصه</button>
+<p id="market-summary-status" role="status"></p>
+</section><script>{MARKET_SUMMARY_SCRIPT}</script>""", extra_style="""
+#market-summary-text{display:block;width:100%;margin:.5rem 0;padding:.6rem;font:inherit;resize:vertical}
+""")
 
 
 def manual_number(form, key):
@@ -1197,7 +1248,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def respond(self, status, body=b"", *, location=None):
+    def respond(self, status, body=b"", *, location=None, script_hash=None):
         self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -1205,8 +1256,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "same-origin")
+        script_policy = f"script-src 'sha256-{script_hash}'; " if script_hash else ""
         self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
-                         "base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+                         + script_policy + "base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
         if location:
             self.send_header("Location", location)
         self.end_headers()
@@ -1244,10 +1296,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return self.fail(403, "میزبان محلی معتبر نیست.")
         try:
             path, _, raw = self.path.partition("?")
-            if path == COMBINED_RESEARCH:
+            if path in (COMBINED_RESEARCH, MARKET_SUMMARY):
                 if (self.headers.get_all("Sec-Fetch-Site") not in (None, ["same-origin"], ["none"])
                         or self.headers.get_all("Origin") not in (None, [self.server.origin])):
                     return self.fail(403, "مبدأ درخواست معتبر نیست.")
+            if path == MARKET_SUMMARY:
+                if raw:
+                    return self.fail(400, "پارامتر خلاصهٔ بازار نامعتبر است.")
+                cache = self.server.cache
+                report, failed = cache.get() if cache is not None else (None, False)
+                summary = None if failed else research.market_summary(
+                    report, self.server.clock(), MARKET_INDEX_SNAPSHOT)
+                return self.respond(200 if summary is not None else 503, market_summary_page(summary),
+                                    script_hash=MARKET_SUMMARY_SCRIPT_HASH if summary is not None else None)
+            if path == COMBINED_RESEARCH:
                 try:
                     query = research.CombinedQuery.parse(raw)
                 except ValueError:

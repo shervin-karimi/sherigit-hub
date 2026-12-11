@@ -15,8 +15,10 @@ from urllib.parse import parse_qs
 from zoneinfo import ZoneInfoNotFoundError
 
 import combine_analysis as combined
+from fetch_market_indices import TARGETS as INDEX_TARGETS
 import fetch_underlying_history as fetch
 import greeks_evidence_registry as evidence
+from paper_quotes import TEHRAN
 import shadow_collector as collector
 import shadow_multiday
 import shadow_watch as watch
@@ -162,6 +164,89 @@ def combined_rows(report, query):
     pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
     number = min(query.page, pages)
     return rows[(number - 1) * PAGE_SIZE:number * PAGE_SIZE], total, number, pages
+
+
+def market_indices_for(day, now, path):
+    """Use only local index records whose reported trading date matches the archive date."""
+    try:
+        data, _ = watch.read_object(path, 64 * 1024)
+        fetched = watch.parse_time(data.get("fetched_at"))
+    except (OSError, ValueError):
+        return None
+    indices = data.get("indices")
+    fetched_tehran = fetched.astimezone(TEHRAN)
+    if (data.get("status") != "موفق" or fetched > now or fetched_tehran.date().isoformat() < day
+            or not isinstance(indices, dict)):
+        return None
+
+    items = {}
+    for name in INDEX_TARGETS.values():
+        row = indices.get(name)
+        if not isinstance(row, dict) or str(row.get("event_date")) != day.replace("-", ""):
+            continue
+        level, change = row.get("index_value"), row.get("change_percent")
+        if numeric(level) and numeric(change) and level > 0:
+            items[name] = {"index_value": level, "reported_change_pct": change}
+    if not items:
+        return None
+    return {"reported_event_date": day, "file_timestamp_tehran": fetched_tehran.isoformat(),
+            "indices": items}
+
+
+def market_summary(report, now, index_path):
+    """Prepare a bounded, public-market-only snapshot for manual sharing."""
+    days = report.get("days", {}) if report else {}
+    if not days:
+        return None
+    day = max(days)
+    latest = days[day]
+    received = watch.parse_time(latest["receipt_utc"])
+    if received > now:
+        return None
+
+    rows = list(latest["contracts"].values())
+    activity = {}
+    for side in ("CALL", "PUT"):
+        contracts = [row for row in rows if row["option_type"] == side]
+        volume = [row["trade_volume"] for row in contracts if row["trade_volume"] is not None]
+        activity[side] = {
+            "contracts": len(contracts),
+            "two_sided_quotes": sum(row["two_sided"] for row in contracts),
+            "screen_passed": sum(row["candidate_eligible"] for row in contracts),
+            "contracts_with_reported_volume": len(volume),
+            "reported_volume_total": sum(volume) if volume else None,
+        }
+
+    groups = {}
+    for row in rows:
+        groups.setdefault(row["underlying_code"], []).append(row)
+    underlyings = []
+    for code, contracts in groups.items():
+        names = {row["underlying_symbol"] for row in contracts if row["underlying_symbol"]}
+        prices = {row["underlying_closing_price"] for row in contracts if row["underlying_closing_price"]}
+        symbol = next(iter(names)) if len(names) == 1 else None
+        if symbol is not None and not re.fullmatch(r"[\w\u200c\-]{1,40}", symbol):
+            symbol = None
+        trades = [row["trade_count"] for row in contracts if row["trade_count"] is not None]
+        underlyings.append({
+            "underlying_id": code, "symbol": symbol,
+            "reported_closing_price_raw": next(iter(prices)) if len(prices) == 1 else None,
+            "option_contracts": len(contracts), "contracts_with_reported_trades": len(trades),
+            "reported_option_trade_count": sum(trades) if trades else None,
+        })
+    underlyings.sort(key=lambda row: (-(row["reported_option_trade_count"] or 0), row["underlying_id"]))
+
+    return {
+        "archive_date_tehran": day, "capture_id": latest["capture_id"],
+        "http_received_at_tehran": latest["receipt_tehran"],
+        "snapshot_age_minutes": int((now - received).total_seconds() // 60),
+        "dataset_class": report.get("dataset_class"), "source_url": report.get("source_url"),
+        "exchange_quote_time_verified": False,
+        "observed_contracts": len(rows), "observed_underlyings": len(groups),
+        "options_by_side": activity,
+        "top_underlyings_by_reported_option_trades": underlyings[:8],
+        "same_date_market_indices_separate_snapshot": market_indices_for(day, now, index_path),
+    }
 
 
 def numeric(value):
