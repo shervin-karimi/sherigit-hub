@@ -891,8 +891,25 @@ class PaperTradingTests(unittest.TestCase):
         with patch("trade_manager.PaperTrading", return_value=self.ledger) as build:
             with redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(main(command), 0)
-            self.assertEqual(json.loads(out.getvalue())["status"], "OPEN")
+            manual_fill = json.loads(out.getvalue())
+            self.assertEqual(manual_fill["status"], "OPEN")
+            self.assertEqual(manual_fill["quantity"], 1)
             build.assert_called_once_with(self.path, catalog=self.catalog, sessions=self.sessions, policy=self.policy)
+
+            quantity_at = command.index("--quantity")
+            automatic = command.copy()
+            automatic[quantity_at:quantity_at + 2] = ["--auto-quantity"]
+            automatic[-1] = "cli-auto"
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(main(automatic), 0)
+            self.assertEqual(json.loads(out.getvalue())["quantity"], 9)
+
+            for invalid in (command + ["--auto-quantity"],
+                            command[:quantity_at] + command[quantity_at + 2:]):
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                    main(invalid)
+                self.assertEqual(error.exception.code, 2)
+
             self.now += timedelta(minutes=6)
             command[-1] = "cli-new"
             with redirect_stderr(io.StringIO()) as err:

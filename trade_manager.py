@@ -324,7 +324,10 @@ def add_paper_commands(commands):
         action.add_argument("--quote", type=Path, required=True, help="فایل محلی مظنه (JSON)")
         if name == "buy":
             action.add_argument("--calendar", type=Path, help="تقویم محلی جلسات معاملاتی تهران")
-            action.add_argument("--quantity", type=int, required=True)
+            sizing = action.add_mutually_exclusive_group(required=True)
+            sizing.add_argument("--quantity", type=int, help="تعداد قرارداد برای خرید آزمایشی")
+            sizing.add_argument("--auto-quantity", action="store_true",
+                                help="تعیین تعداد بر اساس عمق مظنه و حدود ریسک")
             action.add_argument("--order-id", required=True, help="شناسهٔ یکتا برای جلوگیری از ثبت تکراری")
         else:
             action.add_argument("--position-id", type=int, required=True)

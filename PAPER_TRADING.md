@@ -19,6 +19,18 @@ python trade_manager.py paper --policy policy.json status
 python trade_manager.py paper history
 ```
 
+To size a simulated buy from the current quote's remaining liquidity and the
+ledger's risk limits, use `--auto-quantity`:
+
+```sh
+python trade_manager.py paper --policy policy.json --catalog catalog.json buy \
+  --calendar sessions.json --order-id order-002 --auto-quantity --quote quote.json
+```
+
+Choose exactly one of `--quantity` and `--auto-quantity`. Automatic sizing
+rejects the request when the calculated quantity is zero. Retrying the same
+request with the same order ID returns the existing fill.
+
 ## Bot ownership and hard limits
 
 Use a trusted local policy file with explicit positive integer limits. Example
