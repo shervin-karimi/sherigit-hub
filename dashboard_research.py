@@ -52,6 +52,8 @@ def text_key(value):
 
 
 def query_values(raw, fields):
+    if raw == "":
+        return {}
     if len(raw) > 2048 or not raw.isascii() or re.search(r"%(?![0-9a-fA-F]{2})", raw):
         raise ValueError("invalid query encoding or length")
     values = parse_qs(raw, keep_blank_values=True, strict_parsing=True, max_num_fields=len(fields), errors="strict")

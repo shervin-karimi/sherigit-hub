@@ -47,6 +47,11 @@ def observation(day, contracts):
 
 
 class CandidateQueryTests(unittest.TestCase):
+    def test_empty_query_defaults_without_invoking_strict_parser(self):
+        with patch.object(research, "parse_qs", side_effect=ValueError("bad query field: ''")):
+            self.assertEqual(research.Query.parse(""), research.Query())
+            self.assertEqual(research.CombinedQuery.parse(""), research.CombinedQuery())
+
     def test_search_type_underlying_spread_and_screening_status(self):
         rows = {
             "111": contract(), "222": contract(option_type="PUT", spread_percent=1.5),
