@@ -50,6 +50,13 @@ class DashboardTests(unittest.TestCase):
         return {path.relative_to(self.root): hashlib.sha256(path.read_bytes()).hexdigest()
                 for path in self.root.rglob("*") if path.is_file()}
 
+    def test_calendar_warning_and_legacy_report(self):
+        from shadow_pilot_dashboard import calendar_section
+        self.assertEqual(calendar_section({}), "")
+        html = calendar_section({"پوشش تقویم": {"status": "exhausted", "last_listed_date": "<script>"}})
+        self.assertIn("هیچ جلسه‌ای", html)
+        self.assertNotIn("<script>", html)
+
     def test_daily_report_shows_both_sides_ownership_capacity_and_unverified_time(self):
         report = self.ingest(paper=True)
         self.assertEqual(set(report["مشاهدات و غربال پژوهشی"]["قراردادها"]), {"202", "303"})

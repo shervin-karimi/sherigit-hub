@@ -314,7 +314,18 @@ def paper_tick(root, paths, sessions, now, state, save, *, may_fill):
     }
 
 
-def tick(config, *, dry_run=False):
+def calendar_summary(sessions, windows, now, review):
+    summary = schedule.calendar_coverage(sessions, windows, now)
+    if review is not None:
+        try:
+            summary["review"] = schedule.review_calendars(sessions, windows, review, now)
+        except (OSError, ValueError, OverflowError):
+            summary["review"] = {"error": "invalid_calendar_inputs", "applied": False,
+                                 "execution_eligible": False}
+    return summary
+
+
+def tick(config, *, dry_run=False, review=None):
     root, calendar, windows, gap, paper = configuration(config)
     sessions, calendar_hash = schedule.load_calendar(calendar)
     windows = schedule.intervals(windows)
@@ -322,13 +333,14 @@ def tick(config, *, dry_run=False):
         now = collector.checked_clock(collector.utc_now())
         slot, reason = schedule.schedule_slot(sessions, windows, now)
         return {"وضعیت": "پیش‌بررسی", "پنجرهٔ فعال": slot is not None, "مانع": reason,
+                "پوشش تقویم": calendar_summary(sessions, windows, now, review),
                 "مسیر مستقل دفتر تعریف شده": paper is not None}
     private_directory(root)
     with collector.locked(root, exclusive=True):
-        return tick_locked(root, sessions, windows, gap, paper, calendar_hash)
+        return tick_locked(root, sessions, windows, gap, paper, calendar_hash, review=review)
 
 
-def tick_locked(root, sessions, windows, gap, paper, calendar_hash):
+def tick_locked(root, sessions, windows, gap, paper, calendar_hash, *, review=None):
     state_file = root / "state.json"
     state = load_state(state_file)
     previous = max((collector.utc(state[key]) for key in (
@@ -399,6 +411,7 @@ def tick_locked(root, sessions, windows, gap, paper, calendar_hash):
         alerts.append(account)
     report = {
         "تاریخ تهران": day, "زمان گزارش": local.isoformat(), "هش تقویم": calendar_hash,
+        "پوشش تقویم": calendar_summary(sessions, windows, now, review),
         "گردآوری": capture, "مشاهدات و غربال پژوهشی": observations,
         "صلاحیت اجرای مشاهده": False, "پوشش شواهد واقعی": evidence_coverage(),
         "دفتر آزمایشی": account, "هشدارهای عملیاتی": alerts,
@@ -452,7 +465,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     for action in ("tick", "check", "status"):
-        commands.add_parser(action).add_argument("--config", required=True, type=Path)
+        sub = commands.add_parser(action)
+        sub.add_argument("--config", required=True, type=Path)
+        if action != "status":
+            sub.add_argument("--review-calendars", nargs=2, type=Path, metavar=("A", "B"),
+                             help="compare two local calendars for the same market scope, report only")
     archive = commands.add_parser("verify-archive", help="read and optionally compare a sealed archive")
     archive.add_argument("--root", required=True, type=Path)
     archive.add_argument("--expected-count", type=int)
@@ -467,7 +484,8 @@ def main(argv=None):
                 collector.log_event("verify_archive_failed", reason=str(error))
                 result = {"error": "archive verification failed"}
         else:
-            result = status(args.config) if args.action == "status" else tick(args.config, dry_run=args.action == "check")
+            result = status(args.config) if args.action == "status" else tick(
+                args.config, dry_run=args.action == "check", review=args.review_calendars)
     except (OSError, ValueError, ZoneInfoNotFoundError) as error:
         collector.log_event("pilot_failed", reason=str(error))
         return 1

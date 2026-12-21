@@ -240,6 +240,38 @@ def raw_time(value):
     return ltr(value) if value else "—"
 
 
+def calendar_section(report):
+    data = report.get("پوشش تقویم")
+    if not isinstance(data, dict):
+        return ""
+    labels = {
+        "exhausted": "هیچ جلسه‌ای در تقویم باقی نمانده است.",
+        "no_overlap": "ساعت جمع‌آوری با جلسات باقی‌مانده هم‌پوشانی ندارد.",
+        "last_day": "امروز آخرین روز دارای بازهٔ جمع‌آوری است.",
+        "scheduled": "برای روزهای بعد بازهٔ جمع‌آوری ثبت شده است.",
+    }
+    state = data.get("status")
+    label = labels.get(state, "وضعیت پوشش تقویم نامشخص است.") if isinstance(state, str) else "وضعیت نامعتبر"
+    css = "" if state == "scheduled" else ' class="pilot-alert"'
+    details = fields([(name, ltr(str(data[key]))) for key, name in (
+        ("first_start_tehran", "شروع اولین بازهٔ جاری یا آینده"),
+        ("last_end_tehran", "پایان آخرین بازه"),
+        ("last_listed_date", "آخرین تاریخ در تقویم"),
+    ) if data.get(key)])
+    review = data.get("review")
+    if isinstance(review, dict):
+        days = review.get("days")
+        if isinstance(days, dict):
+            counts = [item.get("status") for item in days.values() if isinstance(item, dict)]
+            conflicts = counts.count("disagreement") + counts.count("active_conflict")
+            missing = counts.count("one_source_only") + counts.count("missing_evidence")
+            details += (f"<p>مقایسهٔ ۱۴ روز، بدون تغییر تقویم · نیازمند بررسی {counts.count('review_only')}"
+                        f" · تعارض {conflicts} · شواهد ناکافی {missing} · بدون هم‌پوشانی {counts.count('no_overlap')}</p>")
+        else:
+            details += '<p class="pilot-alert">ورودی مقایسهٔ تقویم نامعتبر است.</p>'
+    return section("تقویم جمع‌آوری هنگام گزارش (تهران)", f"<p{css}>{label}</p>" + details)
+
+
 def alerts_section(report):
     alerts = [f'{item.get("وضعیت", "")} · {item.get("علت") or item.get("مانع") or ""}'
               for item in report["هشدارهای عملیاتی"]]
@@ -265,7 +297,7 @@ def dashboard(report, generated, health, filters, now, today):
     breakdown = fields([(label, shown(count)) for label, count in reasons.items()]) if reasons else ""
     report_age = "" if fresh else "<p class='pilot-alert'>این گزارش تاریخی یا قدیمی است.</p>"
     return document(
-        lead + f'<section class="pilot-summary"><h2>پوشش آخرین مشاهدهٔ روز</h2><div class="cards">{cards}</div>'
+        lead + calendar_section(report) + f'<section class="pilot-summary"><h2>پوشش آخرین مشاهدهٔ روز</h2><div class="cards">{cards}</div>'
         + report_age + filters_form(filters, today)
         + (f"<details><summary>دلایل رد در کل مشاهده</summary>{breakdown}</details>" if breakdown else "") + "</section>"
         + '<div class="pilot-grid">' + health_section(health, report["گردآوری"], observation,

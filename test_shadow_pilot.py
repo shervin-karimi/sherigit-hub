@@ -105,6 +105,88 @@ class PilotTests(unittest.TestCase):
     def report(self):
         return pilot.tick(self.config)
 
+    def test_calendar_exhaustion_is_visible_without_capture(self):
+        self.now += timedelta(days=40)
+        check = pilot.tick(self.config, dry_run=True)
+        self.assertFalse(self.output.exists())
+        report = self.report()
+        self.assertEqual(check["پوشش تقویم"], report["پوشش تقویم"])
+        self.assertEqual(report["پوشش تقویم"]["status"], "exhausted")
+        self.assertEqual(report["گردآوری"]["علت"], "no_listed_session")
+        self.fetch.assert_not_called()
+
+    def test_calendar_windows_are_half_open_in_tehran(self):
+        schedule = pilot.schedule
+        sessions = {"2026-11-22": schedule.intervals(["09:00-12:30"])}
+        windows = schedule.intervals(["08:00-09:00", "09:30-10:00", "12:00-13:00"])
+        result = schedule.calendar_coverage(sessions, windows, self.now)
+        self.assertEqual(result["status"], "last_day")
+        self.assertEqual(result["first_start_tehran"], "2026-11-22 09:30")
+        self.assertEqual(result["last_end_tehran"], "2026-11-22 12:30")
+        self.assertEqual(schedule.calendar_coverage(sessions, windows, self.now + timedelta(hours=3))["status"],
+                         "exhausted")
+        self.assertEqual(schedule.calendar_coverage(sessions, windows[:1], self.now)["status"], "no_overlap")
+
+    def test_future_overlap_does_not_authorize_missing_day(self):
+        self.now += timedelta(days=1)
+        check = pilot.tick(self.config, dry_run=True)
+        self.assertEqual(check["پوشش تقویم"]["first_start_tehran"], "2026-11-29 09:00")
+        self.assertEqual(check["پوشش تقویم"]["status"], "scheduled")
+        self.assertEqual(check["مانع"], "no_listed_session")
+        self.assertFalse(check["پنجرهٔ فعال"])
+        self.fetch.assert_not_called()
+
+    def test_optional_review_is_read_only_even_when_both_inputs_agree(self):
+        self.now += timedelta(days=1)
+        pair = [self.root / name for name in ("a.json", "b.json")]
+        for path in pair:
+            self.write(path, {"source": path.name, "sessions": {"2026-11-23": ["09:00-12:30"]}})
+        original = self.calendar.read_bytes()
+        result = pilot.tick(self.config, review=pair)
+        review = result["پوشش تقویم"]["review"]
+        self.assertEqual(len(review["days"]), 14)
+        self.assertEqual(review["days"]["2026-11-23"]["status"], "review_only")
+        self.assertFalse(review["execution_eligible"] or review["applied"] or review["source_verified"])
+        self.assertEqual(result["گردآوری"]["علت"], "no_listed_session")
+        self.assertEqual(self.calendar.read_bytes(), original)
+        self.fetch.assert_not_called()
+
+    def test_review_rejects_invalid_and_duplicate_inputs(self):
+        other = self.root / "b.json"
+        for raw in (None, self.calendar.read_bytes(), b'{"source":"x","source":"y","sessions":{}}'):
+            if raw is not None:
+                other.write_bytes(raw)
+            check = pilot.tick(self.config, dry_run=True, review=(self.calendar, other))
+            self.assertEqual(check["پوشش تقویم"]["review"]["error"], "invalid_calendar_inputs")
+        self.fetch.assert_not_called()
+
+    def test_review_ignores_elapsed_slots_and_rejects_same_source(self):
+        a, b = self.root / "a.json", self.root / "b.json"
+        hours = {"2026-11-22": ["09:00-09:30"]}
+        self.write(a, {"source": "Example", "sessions": hours})
+        self.write(b, {"source": " EXAMPLE ", "sessions": hours})
+        with self.assertRaises(ValueError):
+            pilot.schedule.review_calendars({}, [], (a, b), self.now)
+        self.write(b, {"source": "b", "sessions": hours})
+        result = pilot.schedule.review_calendars({}, pilot.schedule.intervals(["09:00-12:00"]), (a, b), self.now)
+        self.assertEqual(result["days"]["2026-11-22"]["status"], "no_overlap")
+
+    def test_review_cases_and_tehran_midnight(self):
+        self.now = datetime(2026, 11, 21, 20, 30, tzinfo=timezone.utc)
+        a, b = self.root / "a.json", self.root / "b.json"
+        days = {"2026-11-22": ["09:00-10:00"], "2026-11-23": ["09:00-10:00"],
+                "2026-11-24": ["12:30-13:00"], "2026-11-25": ["09:00-10:00"]}
+        self.write(a, {"source": "a", "sessions": days})
+        del days["2026-11-25"]
+        days["2026-11-23"] = ["09:30-10:00"]
+        self.write(b, {"source": "b", "sessions": days})
+        result = pilot.tick(self.config, dry_run=True, review=(a, b))
+        review = result["پوشش تقویم"]["review"]["days"]
+        self.assertEqual(min(review), "2026-11-22")
+        self.assertEqual([r["status"] for r in list(review.values())[:5]],
+                         ["active_conflict", "disagreement", "no_overlap", "one_source_only", "missing_evidence"])
+        self.assertTrue(all("proposed_hours" not in r for r in review.values()))
+
     def test_scheduled_capture_seals_and_scans_all_sides_after_restart(self):
         self.assertTrue(pilot.tick(self.config, dry_run=True)["پنجرهٔ فعال"])
         self.fetch.assert_not_called()

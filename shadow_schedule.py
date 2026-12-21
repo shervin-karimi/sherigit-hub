@@ -1,7 +1,7 @@
 """Optional one-shot Tehran-time gate for the public Shadow Watch collector."""
 
 import argparse
-from datetime import date, time
+from datetime import date, time, timedelta
 from pathlib import Path
 import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -27,7 +27,7 @@ def intervals(values):
     return result
 
 
-def load_calendar(path):
+def _calendar_details(path):
     data, raw = watch.read_object(path, watch.MAX_META)
     source, sessions = data.get("source"), data.get("sessions")
     watch.require(isinstance(source, str) and source.strip()
@@ -38,11 +38,82 @@ def load_calendar(path):
         watch.require(date.fromisoformat(day).isoformat() == day,
                       "session date must be canonical YYYY-MM-DD")
         hours[day] = intervals(values)
-    return hours, watch.digest(raw)
+    return hours, watch.digest(raw), source.strip().casefold()
+
+
+def load_calendar(path):
+    hours, digest, _ = _calendar_details(path)
+    return hours, digest
+
+
+def review_calendars(active, windows, paths, at):
+    """Compare two same-scope calendars offline. Agreement never authorizes a session."""
+    local = at.astimezone(ZoneInfo("Asia/Tehran"))
+    today = local.date()
+    left, right = paths
+    watch.require(not left.samefile(right), "identical calendar input")
+    a, ah, source_a = _calendar_details(left)
+    b, bh, source_b = _calendar_details(right)
+    watch.require(ah != bh and source_a != source_b, "duplicate calendar source")
+    result = {"execution_eligible": False, "applied": False, "source_verified": False,
+              "input_sha256": [ah, bh], "days": {}}
+    for offset in range(14):
+        day = (today + timedelta(days=offset)).isoformat()
+        existing, first, second = active.get(day), a.get(day), b.get(day)
+        if first is None or second is None:
+            status = "missing_evidence" if first is second else "one_source_only"
+        elif first != second:
+            status = "disagreement"
+        elif existing and existing != first:
+            status = "active_conflict"
+        elif not any(max(start, x) < min(end, y) and (offset or min(end, y) > local.time())
+                     for start, end in first for x, y in windows):
+            status = "no_overlap"
+        else:
+            status = "matches_active" if existing else "review_only"
+        result["days"][day] = {"status": status, "listed": bool(existing)}
+        if status == "review_only":
+            result["days"][day]["proposed_hours"] = [
+                f"{start:%H:%M}-{end:%H:%M}" for start, end in first]
+    return result
 
 
 def containing(spans, at):
     return next((span for span in spans if span[0] <= at < span[1]), None)
+
+
+def calendar_coverage(sessions, windows, at):
+    """Describe configured overlaps only. Never infer exchange sessions."""
+    local = at.astimezone(ZoneInfo("Asia/Tehran"))
+    today = local.date().isoformat()
+    first = last = None
+    remaining = False
+    for day in sorted(sessions):
+        if day < today:
+            continue
+        i = 0
+        for start, end in sessions[day]:
+            if day == today and end <= local.time():
+                continue
+            remaining = True
+            while i < len(windows) and windows[i][1] <= start:
+                i += 1
+            j = i
+            while j < len(windows) and windows[j][0] < end:
+                left, right = max(start, windows[j][0]), min(end, windows[j][1])
+                if day > today or right > local.time():
+                    if first is None:
+                        first = f"{day} {left:%H:%M}"
+                    last = f"{day} {right:%H:%M}"
+                j += 1
+    if first is None:
+        status = "no_overlap" if remaining else "exhausted"
+    elif last[:10] == today:
+        status = "last_day"
+    else:
+        status = "scheduled"
+    return {"status": status, "first_start_tehran": first, "last_end_tehran": last,
+            "last_listed_date": max(sessions)}
 
 
 def schedule_slot(sessions, windows, at):
