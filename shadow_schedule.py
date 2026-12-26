@@ -1,7 +1,7 @@
 """Optional one-shot Tehran-time gate for the public Shadow Watch collector."""
 
 import argparse
-from datetime import date, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -27,7 +27,7 @@ def intervals(values):
     return result
 
 
-def _calendar_details(path):
+def _calendar_details(path, *, review=False):
     data, raw = watch.read_object(path, watch.MAX_META)
     source, sessions = data.get("source"), data.get("sessions")
     watch.require(isinstance(source, str) and source.strip()
@@ -37,44 +37,162 @@ def _calendar_details(path):
     for day, values in sessions.items():
         watch.require(date.fromisoformat(day).isoformat() == day,
                       "session date must be canonical YYYY-MM-DD")
-        hours[day] = intervals(values)
-    return hours, watch.digest(raw), source.strip().casefold()
+        hours[day] = [] if review and values == [] else intervals(values)
+    return hours, watch.digest(raw), source.strip().casefold(), data
 
 
 def load_calendar(path):
-    hours, digest, _ = _calendar_details(path)
+    hours, digest, _, _ = _calendar_details(path)
     return hours, digest
 
 
+IDENTITY = ("source_id", "publisher_id", "origin_publisher_id", "origin_document_id", "notice_id")
+FRESHNESS = ("published_at", "retrieved_at", "effective_date", "valid_until", "notice_id")
+SCOPE = ("venue", "instrument_type", "market", "underlying_category", "trading_phase")
+REVIEW_FLAGS = {"execution_eligible": False, "applied": False, "source_verified": False}
+
+
+def _metadata(data):
+    fields = set(data) - {"source", "sessions"}
+    watch.require(fields <= set(IDENTITY + FRESHNESS + SCOPE), "unsupported review metadata")
+    meta = {}
+    for key in fields:
+        value = data[key]
+        watch.require(isinstance(value, str) and 1 <= len(value) <= 128, "invalid metadata")
+        if key in ("published_at", "retrieved_at"):
+            pattern = (r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+                       r"(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])")
+            watch.require(re.fullmatch(pattern, value) and not value.endswith("-00:00"),
+                          "explicit time offset required")
+            meta[key] = datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+        elif key in ("effective_date", "valid_until"):
+            parsed = date.fromisoformat(value)
+            watch.require(parsed.isoformat() == value, "invalid validity date")
+            meta[key] = parsed
+        else:
+            watch.require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", value), "invalid identifier")
+            meta[key] = value.casefold()
+    return meta
+
+
+def _independence(a, b):
+    issues = []
+    if not all(k in m for m in (a, b) for k in IDENTITY):
+        issues.append("missing_provenance")
+    for key, reason in (("source_id", "same_identity"), ("origin_document_id", "shared_document"),
+                        ("notice_id", "shared_notice")):
+        if key in a and a[key] == b.get(key):
+            issues.append(reason)
+    publishers = [{m[k] for k in ("publisher_id", "origin_publisher_id") if k in m}
+                  for m in (a, b)]
+    if publishers[0] & publishers[1]:
+        issues.append("same_publisher")
+    if any("origin_publisher_id" in m and "publisher_id" in m
+           and m["origin_publisher_id"] != m["publisher_id"] for m in (a, b)):
+        issues.append("republication")
+    return issues or ["unverified"]
+
+
+def _scope(a, b):
+    issues = [key + "_mismatch" for key in SCOPE if key in a and key in b and a[key] != b[key]]
+    if not all(k in m for m in (a, b) for k in SCOPE):
+        issues.append("unspecified")
+    supported = {"venue": ("tse", "ifb"), "instrument_type": ("option",),
+                 "market": ("options",), "trading_phase": ("continuous",)}
+    if any(k in m and m[k] not in allowed for m in (a, b) for k, allowed in supported.items()):
+        issues.append("unsupported_scope")
+    return issues or ["compatible_claims"]
+
+
+def _freshness(meta, local, day):
+    issues = []
+    if not all(k in meta for k in FRESHNESS):
+        issues.append("missing_freshness")
+    published, retrieved = meta.get("published_at"), meta.get("retrieved_at")
+    start, end = meta.get("effective_date"), meta.get("valid_until")
+    if published and published > local:
+        issues.append("future_publication")
+    if retrieved and retrieved > local:
+        issues.append("future_retrieval")
+    if published and retrieved and published > retrieved:
+        issues.append("publication_after_retrieval")
+    if start and end and start > end:
+        issues.append("invalid_range")
+    if end and local.date() > end:
+        issues.append("expired")
+    if (start and day < start) or (end and day > end):
+        issues.append("outside_validity")
+    return issues
+
+
+def _compare(left, right):
+    if left is None or right is None:
+        return "unknown"
+    return "match" if left == right else "conflict"
+
+
+def _remaining(earliest, *groups):
+    """Intersect sorted, half-open spans without materializing any sessions."""
+    if any(group is None for group in groups):
+        return None
+    streams = [iter(group) for group in groups]
+    spans = [next(stream, None) for stream in streams]
+    while all(spans):
+        index = min(range(len(spans)), key=lambda i: spans[i][1])
+        if max(earliest, *(start for start, _ in spans)) < spans[index][1]:
+            return True
+        spans[index] = next(streams[index], None)
+    return False
+
+
 def review_calendars(active, windows, paths, at):
-    """Compare two same-scope calendars offline. Agreement never authorizes a session."""
+    """Compare claims offline. Neither agreement nor metadata establishes authenticity."""
+    watch.require(at.utcoffset() is not None, "aware review time required")
     local = at.astimezone(ZoneInfo("Asia/Tehran"))
-    today = local.date()
     left, right = paths
+    watch.require(isinstance(left, Path) and isinstance(right, Path), "invalid calendar paths")
     watch.require(not left.samefile(right), "identical calendar input")
-    a, ah, source_a = _calendar_details(left)
-    b, bh, source_b = _calendar_details(right)
+    a, ah, source_a, raw_a = _calendar_details(left, review=True)
+    b, bh, source_b, raw_b = _calendar_details(right, review=True)
     watch.require(ah != bh and source_a != source_b, "duplicate calendar source")
-    result = {"execution_eligible": False, "applied": False, "source_verified": False,
-              "input_sha256": [ah, bh], "days": {}}
+    ma, mb = _metadata(raw_a), _metadata(raw_b)
+    scope, independence = _scope(ma, mb), _independence(ma, mb)
+    result = {**REVIEW_FLAGS, "input_sha256": [ah, bh], "days": {},
+              "scope": scope, "independence": independence}
     for offset in range(14):
-        day = (today + timedelta(days=offset)).isoformat()
+        current = local.date() + timedelta(days=offset)
+        day = current.isoformat()
         existing, first, second = active.get(day), a.get(day), b.get(day)
+        earliest = time.min if offset else local.time()
+        overlap = {name: _remaining(earliest, spans, windows)
+                   for name, spans in (("a", first), ("b", second), ("active", existing))}
+        overlap["both_sources"] = _remaining(earliest, first, second, windows)
+        freshness = {"a": _freshness(ma, local, current), "b": _freshness(mb, local, current)}
         if first is None or second is None:
             status = "missing_evidence" if first is second else "one_source_only"
         elif first != second:
             status = "disagreement"
         elif existing and existing != first:
             status = "active_conflict"
-        elif not any(max(start, x) < min(end, y) and (offset or min(end, y) > local.time())
-                     for start, end in first for x, y in windows):
+        elif not first:
+            status = "closed"
+        elif not overlap["a"]:
             status = "no_overlap"
+        elif existing:
+            status = "matches_active"
+        elif (ma or mb) and (scope != ["compatible_claims"] or independence != ["unverified"]
+                             or any(freshness.values())):
+            status = "insufficient_evidence"
         else:
-            status = "matches_active" if existing else "review_only"
-        result["days"][day] = {"status": status, "listed": bool(existing)}
+            status = "review_only"
+        row = {"status": status, "listed": bool(existing), "freshness": freshness,
+               "a_vs_active": _compare(first, existing), "b_vs_active": _compare(second, existing),
+               "a_vs_b": _compare(first, second), "remaining_overlap": overlap,
+               "availability": {key: "unknown" if spans is None else "hours" if spans else "closed"
+                                for key, spans in (("a", first), ("b", second))}}
         if status == "review_only":
-            result["days"][day]["proposed_hours"] = [
-                f"{start:%H:%M}-{end:%H:%M}" for start, end in first]
+            row["proposed_hours"] = [f"{start:%H:%M}-{end:%H:%M}" for start, end in first]
+        result["days"][day] = row
     return result
 
 

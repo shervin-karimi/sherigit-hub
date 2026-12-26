@@ -240,6 +240,48 @@ def raw_time(value):
     return ltr(value) if value else "—"
 
 
+def _calendar_review(review):
+    note = "<p>مقایسه صرفاً برای بررسی است. تقویم فعال تغییر نکرده و مجوز جمع‌آوری صادر نشده است.</p>"
+    days = review.get("days")
+    if not isinstance(days, dict) or not days or len(days) > 14 or "error" in review:
+        return note + '<p class="pilot-alert">ورودی مقایسهٔ تقویم نامعتبر است.</p>'
+    matches = disagreements = conflicts = missing = stale = elapsed = proposals = 0
+    attention = []
+    for day, row in days.items():
+        try:
+            if date.fromisoformat(day).isoformat() != day or not isinstance(row, dict):
+                raise ValueError
+        except (ValueError, TypeError):
+            return note + '<p class="pilot-alert">گزارش مقایسه نامعتبر است.</p>'
+        status = row.get("status")
+        comparisons = (row.get("a_vs_active"), row.get("b_vs_active"))
+        matches += comparisons == ("match", "match") or status == "matches_active"
+        disagreements += row.get("a_vs_b") == "conflict" or status == "disagreement"
+        conflicts += "conflict" in comparisons or status == "active_conflict"
+        missing += status in ("one_source_only", "missing_evidence", "insufficient_evidence")
+        proposals += status == "review_only"
+        freshness = row.get("freshness")
+        stale += freshness != {"a": [], "b": []}
+        overlap = row.get("remaining_overlap")
+        elapsed += status == "no_overlap" or (isinstance(overlap, dict)
+                                              and any(v is False for v in overlap.values()))
+        if (status != "matches_active" or freshness != {"a": [], "b": []}
+                or review.get("scope") != ["compatible_claims"]
+                or review.get("independence") != ["unverified"]):
+            attention.append(day)
+    scope = review.get("scope")
+    scope_label = ("دامنهٔ اعلام‌شده سازگار است" if scope == ["compatible_claims"] else
+                   "دامنهٔ بازار یا نوع ابزار نامشخص است" if not scope or scope == ["unspecified"] else
+                   "اختلاف بازار یا نوع ابزار، دستهٔ پایه یا مرحلهٔ معامله")
+    dates = "، ".join(ltr(day) for day in sorted(attention)) or "—"
+    return (note + f"<p>تعداد روزهای بررسی‌شده {len(days)} · تطابق با تقویم فعال {matches}"
+            f" · اختلاف بین منابع {disagreements} · اختلاف با تقویم فعال {conflicts}"
+            f" · شواهد ناکافی {missing} · پیشنهاد صرفاً برای بررسی {proposals}</p>"
+            f'<p class="pilot-alert">عدم احراز استقلال منابع · {scope_label}'
+            f" · اعتبار زمانی نامشخص یا منقضی یا ناسازگار {stale} · نبود هم‌پوشانی زمانی {elapsed}</p>"
+            f"<p>تاریخ‌های نیازمند بررسی {dates}</p>")
+
+
 def calendar_section(report):
     data = report.get("پوشش تقویم")
     if not isinstance(data, dict):
@@ -260,15 +302,7 @@ def calendar_section(report):
     ) if data.get(key)])
     review = data.get("review")
     if isinstance(review, dict):
-        days = review.get("days")
-        if isinstance(days, dict):
-            counts = [item.get("status") for item in days.values() if isinstance(item, dict)]
-            conflicts = counts.count("disagreement") + counts.count("active_conflict")
-            missing = counts.count("one_source_only") + counts.count("missing_evidence")
-            details += (f"<p>مقایسهٔ ۱۴ روز، بدون تغییر تقویم · نیازمند بررسی {counts.count('review_only')}"
-                        f" · تعارض {conflicts} · شواهد ناکافی {missing} · بدون هم‌پوشانی {counts.count('no_overlap')}</p>")
-        else:
-            details += '<p class="pilot-alert">ورودی مقایسهٔ تقویم نامعتبر است.</p>'
+        details += _calendar_review(review)
     return section("تقویم جمع‌آوری هنگام گزارش (تهران)", f"<p{css}>{label}</p>" + details)
 
 

@@ -319,9 +319,8 @@ def calendar_summary(sessions, windows, now, review):
     if review is not None:
         try:
             summary["review"] = schedule.review_calendars(sessions, windows, review, now)
-        except (OSError, ValueError, OverflowError):
-            summary["review"] = {"error": "invalid_calendar_inputs", "applied": False,
-                                 "execution_eligible": False}
+        except (OSError, ValueError, OverflowError, TypeError, RecursionError):
+            summary["review"] = {**schedule.REVIEW_FLAGS, "error": "invalid_calendar_inputs"}
     return summary
 
 

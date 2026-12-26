@@ -9,7 +9,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 import shadow_pilot as pilot
-from shadow_pilot_dashboard import HOST, PilotServer
+from shadow_pilot_dashboard import HOST, PilotServer, calendar_section
 import test_shadow_pilot as synthetic
 
 
@@ -51,11 +51,37 @@ class DashboardTests(unittest.TestCase):
                 for path in self.root.rglob("*") if path.is_file()}
 
     def test_calendar_warning_and_legacy_report(self):
-        from shadow_pilot_dashboard import calendar_section
         self.assertEqual(calendar_section({}), "")
         html = calendar_section({"پوشش تقویم": {"status": "exhausted", "last_listed_date": "<script>"}})
         self.assertIn("هیچ جلسه‌ای", html)
         self.assertNotIn("<script>", html)
+
+    def test_review_warnings_and_sensitive_metadata(self):
+        review = self.fixture.review_pair(
+            dict(sessions={"2026-12-26": ["12:00-13:00"]}, venue="IFB", publisher_id="private-id"),
+            dict(sessions={"2026-12-27": ["09:00-12:00"]}, valid_until="2026-12-25"))
+        review["debug"] = "https://secret.invalid/<script>"
+        html = calendar_section({"پوشش تقویم": {"review": review}})
+        for expected in ("تعداد روزهای بررسی‌شده 14", "اختلاف با تقویم فعال 1", "اختلاف بین منابع 0",
+                         "تطابق با تقویم فعال 0", "شواهد ناکافی 14", "عدم احراز استقلال منابع",
+                         "اعتبار زمانی نامشخص", "اختلاف بازار", "نبود هم‌پوشانی زمانی 1",
+                         "تاریخ‌های نیازمند بررسی", "2026-12-26", "مجوز جمع‌آوری صادر نشده"):
+            self.assertIn(expected, html)
+        for forbidden in ("private-id", "secret.invalid", "<script>", review["input_sha256"][0]):
+            self.assertNotIn(forbidden, html)
+
+    def test_historical_review_and_invalid_dates(self):
+        review = {"days": {"2026-12-26": {"status": "active_conflict"},
+                           "2026-12-27": {"status": "disagreement"}}}
+        report = {"پوشش تقویم": {"review": review}}
+        html = calendar_section(report)
+        self.assertIn("اختلاف با تقویم فعال 1", html)
+        self.assertIn("اختلاف بین منابع 1", html)
+        review["days"]["<script>/private"] = {}
+        self.assertNotIn("/private", calendar_section(report))
+        report["پوشش تقویم"]["review"] = {"error": "/private"}
+        self.assertNotIn("/private", calendar_section(report))
+        self.assertIn("مجوز جمع‌آوری صادر نشده", calendar_section(report))
 
     def test_daily_report_shows_both_sides_ownership_capacity_and_unverified_time(self):
         report = self.ingest(paper=True)

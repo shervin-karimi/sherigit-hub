@@ -157,7 +157,10 @@ class PilotTests(unittest.TestCase):
             if raw is not None:
                 other.write_bytes(raw)
             check = pilot.tick(self.config, dry_run=True, review=(self.calendar, other))
-            self.assertEqual(check["پوشش تقویم"]["review"]["error"], "invalid_calendar_inputs")
+            review = check["پوشش تقویم"]["review"]
+            self.assertEqual(review["error"], "invalid_calendar_inputs")
+            for flag in ("execution_eligible", "source_verified", "applied"):
+                self.assertIs(review[flag], False)
         self.fetch.assert_not_called()
 
     def test_review_ignores_elapsed_slots_and_rejects_same_source(self):
@@ -186,6 +189,150 @@ class PilotTests(unittest.TestCase):
         self.assertEqual([r["status"] for r in list(review.values())[:5]],
                          ["active_conflict", "disagreement", "no_overlap", "one_source_only", "missing_evidence"])
         self.assertTrue(all("proposed_hours" not in r for r in review.values()))
+
+    def review_pair(self, first=None, second=None, *, legacy=False, at=None, active=True):
+        self.now = at or datetime.fromisoformat("2026-12-26T08:00:00+03:30").astimezone(timezone.utc)
+        day = "2026-12-26"
+        self.settings["windows"] = ["09:00-12:00"]
+        self.write(self.config, self.settings)
+        self.write(self.calendar, {"source": "active", "sessions": {
+            day if active else "2026-12-25": ["09:00-12:00"]}})
+        paths = (self.root / "a", self.root / "b")
+        for path, changes in zip(paths, (first, second)):
+            name = path.name
+            data = dict(source=name, sessions={day: ["09:00-12:00"]})
+            if not legacy:
+                data.update(source_id=name, publisher_id=name, origin_publisher_id=name,
+                            origin_document_id=name, notice_id=name,
+                            published_at="2026-12-24T10:00:00+03:30", retrieved_at="2026-12-25T10:00:00Z",
+                            effective_date=day, valid_until="2027-01-08", venue="TSE",
+                            instrument_type="option", market="options", underlying_category="stock",
+                            trading_phase="continuous")
+            data.update(changes or {})
+            self.write(path, data)
+        before = self.calendar.read_bytes()
+        result = pilot.tick(self.config, dry_run=True, review=paths)
+        self.assertEqual(self.calendar.read_bytes(), before)
+        self.assertFalse(self.output.exists())
+        self.fetch.assert_not_called()
+        review = result["پوشش تقویم"]["review"]
+        for flag in ("execution_eligible", "source_verified", "applied"):
+            self.assertIs(review[flag], False)
+        return review
+
+    def test_legacy_provenance_and_freshness_remain_unknown(self):
+        review = self.review_pair(legacy=True)
+        self.assertIn("missing_provenance", review["independence"])
+        self.assertIn("unspecified", review["scope"])
+        self.assertEqual(review["days"]["2026-12-26"]["freshness"]["a"], ["missing_freshness"])
+
+    def test_canonical_identity_and_republished_notice(self):
+        review = self.review_pair(second=dict(source_id="A", origin_publisher_id="a",
+                                              origin_document_id="a", notice_id="a"))
+        self.assertEqual(set(review["independence"]), {"same_identity", "shared_document",
+                         "shared_notice", "same_publisher", "republication"})
+
+    def test_same_publisher_distinct_files(self):
+        review = self.review_pair(second=dict(publisher_id="A", origin_publisher_id="a"), active=False)
+        self.assertNotEqual(*review["input_sha256"])
+        self.assertEqual(review["independence"], ["same_publisher"])
+        self.assertNotIn("proposed_hours", review["days"]["2026-12-26"])
+
+    def test_declared_validity_is_inclusive_per_tehran_date(self):
+        review = self.review_pair(dict(valid_until="2026-12-26"))
+        self.assertEqual(review["independence"], ["unverified"])
+        self.assertEqual(review["days"]["2026-12-26"]["freshness"]["a"], [])
+        self.assertEqual(review["days"]["2026-12-27"]["freshness"]["a"], ["outside_validity"])
+
+    def test_freshness_independent_failures(self):
+        for changes, expected in [
+            (dict(valid_until="2026-12-25", effective_date="2026-12-24"), "expired"),
+            (dict(retrieved_at="2026-12-26T04:30:01Z"), "future_retrieval"),
+            (dict(published_at="2026-12-25T13:30:01+03:30"), "publication_after_retrieval"),
+            (dict(effective_date="2027-02-01"), "invalid_range"),
+            (dict(effective_date="2026-12-27"), "outside_validity"),
+        ]:
+            with self.subTest(expected):
+                row = self.review_pair(changes, active=False)["days"]["2026-12-26"]
+                self.assertIn(expected, row["freshness"]["a"])
+                self.assertNotIn("proposed_hours", row)
+
+    def test_scope_mismatches_suppress_proposals(self):
+        for key, value in (("venue", "IFB"), ("instrument_type", "equity"), ("market", "cash"),
+                           ("underlying_category", "fund"), ("trading_phase", "auction")):
+            with self.subTest(key):
+                review = self.review_pair({key: value}, active=False)
+                self.assertIn(key + "_mismatch", review["scope"])
+                self.assertEqual(review["days"]["2026-12-26"]["status"], "insufficient_evidence")
+        equity = dict(instrument_type="equity", market="cash")
+        self.assertIn("unsupported_scope", self.review_pair(equity, equity)["scope"])
+
+    def test_one_missing_cannot_hide_active_conflict(self):
+        row = self.review_pair(dict(sessions={"2026-12-26": ["09:00-11:00"]}),
+                               dict(sessions={"2026-12-27": ["09:00-12:00"]}))["days"]["2026-12-26"]
+        self.assertEqual(row["status"], "one_source_only")
+        self.assertEqual((row["a_vs_active"], row["b_vs_active"], row["a_vs_b"]),
+                         ("conflict", "unknown", "unknown"))
+        self.assertEqual(row["remaining_overlap"], {"a": True, "b": None, "active": True, "both_sources": None})
+
+    def test_disjoint_hours_inside_the_same_window(self):
+        review = self.review_pair(dict(sessions={"2026-12-26": ["09:00-10:00"]}),
+                                  dict(sessions={"2026-12-26": ["10:00-11:00"]}))
+        overlap = review["days"]["2026-12-26"]["remaining_overlap"]
+        self.assertTrue(overlap["a"] and overlap["b"])
+        self.assertIs(overlap["both_sources"], False)
+
+    def test_complete_claims_do_not_authorize_capture(self):
+        at = datetime.fromisoformat("2026-12-26T06:00:00+00:00")
+        review = self.review_pair(active=False, at=at)
+        self.assertEqual(review["days"]["2026-12-26"]["proposed_hours"], ["09:00-12:00"])
+        pair = [self.root / name for name in ("a", "b")]
+        result = pilot.tick(self.config, review=pair)
+        self.assertEqual(result["گردآوری"]["علت"], "no_listed_session")
+        self.fetch.assert_not_called()
+
+    def test_simultaneous_conflicts_are_deterministic(self):
+        a = dict(sessions={"2026-12-26": ["12:00-13:00"]}, venue="IFB", notice_id="b")
+        b = dict(sessions={"2026-12-26": ["09:00-11:00"]}, valid_until="2026-12-25")
+        review = self.review_pair(a, b)
+        self.assertEqual(review, self.review_pair(a, b))
+        row = review["days"]["2026-12-26"]
+        self.assertEqual(row["status"], "disagreement")
+        for key in ("a_vs_active", "b_vs_active", "a_vs_b"):
+            self.assertEqual(row[key], "conflict")
+        self.assertFalse(row["remaining_overlap"]["a"])
+        self.assertIn("expired", row["freshness"]["b"])
+        self.assertIn("venue_mismatch", review["scope"])
+        self.assertIn("shared_notice", review["independence"])
+
+    def test_explicit_closed_is_review_only(self):
+        closed = dict(sessions={"2026-12-26": []})
+        days = self.review_pair(closed, closed, active=False)["days"]
+        self.assertEqual(days["2026-12-26"]["status"], "closed")
+        self.assertEqual(days["2026-12-27"]["availability"]["a"], "unknown")
+        self.assertEqual(self.review_pair(closed, closed)["days"]["2026-12-26"]["status"], "active_conflict")
+        with self.assertRaises(ValueError):
+            pilot.schedule.load_calendar(self.root / "a")
+
+    def test_midnight_and_half_open_review_horizon(self):
+        midnight = datetime.fromisoformat("2026-12-25T20:30:00+00:00")
+        for delta in (-1, 0):
+            days = self.review_pair(at=midnight + timedelta(seconds=delta))["days"]
+            self.assertEqual(len(days), 14)
+            self.assertEqual(min(days), "2026-12-25" if delta else "2026-12-26")
+            self.assertEqual(max(days), "2027-01-07" if delta else "2027-01-08")
+        row = self.review_pair(at=midnight + timedelta(hours=12))["days"]["2026-12-26"]
+        self.assertEqual(row["status"], "no_overlap")
+        self.assertIs(row["remaining_overlap"]["active"], False)
+
+    def test_invalid_metadata_is_redacted_and_fail_closed(self):
+        for key, value in (("published_at", "2026-12-25T11:00:00"),
+                           ("retrieved_at", "2026-12-25T11:00:00-00:00"), ("effective_date", False),
+                           ("venue", ["TSE"]), ("publisher_id", "x" * 129), ("market", None),
+                           ("unknown", "/private/token"), ("notice_id", "https://secret.invalid")):
+            with self.subTest(key):
+                self.assertEqual(self.review_pair({key: value}), dict(error="invalid_calendar_inputs",
+                                 execution_eligible=False, applied=False, source_verified=False))
 
     def test_scheduled_capture_seals_and_scans_all_sides_after_restart(self):
         self.assertTrue(pilot.tick(self.config, dry_run=True)["پنجرهٔ فعال"])
