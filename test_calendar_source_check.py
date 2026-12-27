@@ -16,6 +16,29 @@ import calendar_source_check as check
 PAGE = "<html><title>بورس تهران</title><body>بازار</body></html>".encode()
 
 
+TITLES = ("بورس تهران", "فرابورس ایران", "سازمان بورس و اوراق بهادار",
+          "شرکت مدیریت فناوری بورس تهران", "TSETMC API Documentation", "پایگاه خبری سنا",
+          "مرکز تقویم دانشگاه تهران 1405")
+
+
+def html(title, text="متن عمومی"):
+    return f"<html><head><title>{title}</title></head><body>{text}</body></html>".encode()
+
+
+def pdf():
+    data = b"%PDF-1.7\n"
+    offsets = []
+    for i, obj in enumerate((b"/Type /Catalog /Pages 2 0 R", b"/Type /Pages /Kids [3 0 R] /Count 1",
+                             b"/Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources <<>>"), 1):
+        offsets.append(len(data))
+        data += f"{i} 0 obj\n<< ".encode() + obj + b" >>\nendobj\n"
+    pointer = len(data)
+    data += b"xref\n0 4\n0000000000 65535 f \n"
+    for offset in offsets:
+        data += f"{offset:010d} 00000 n \n".encode()
+    return data + b"trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % pointer
+
+
 class DiagnosticTests(unittest.TestCase):
     def setUp(self):
         for target in ("socket.socket", "socket.getaddrinfo", "socket.create_connection"):
@@ -80,7 +103,7 @@ class DiagnosticTests(unittest.TestCase):
 
     def test_pdf(self):
         self.response.headers.replace_header("Content-Type", "application/pdf")
-        self.response.read.return_value = b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n"
+        self.response.read.return_value = pdf()
         self.assertTrue(check.probe(7)["expected_content"])
         self.assertTrue(self.conn.request.call_args.args[1].endswith("?t=1761972997587"))
 
@@ -93,6 +116,77 @@ class DiagnosticTests(unittest.TestCase):
                      b"<html><title>unrelated</title></html>", b""):
             self.response.read.return_value = body
             self.assertEqual(self.outcome(), "UNEXPECTED_CONTENT")
+
+    def test_denial_despite_correct_title(self):
+        for text in ("امکان دسترسی به این سایت وجود ندارد", "403 - Access to this resource is forbidden",
+                     "Please enable cookies to continue", "Access <b>denied</b>", "دسترسي شما محدود شده",
+                     "Verify you are human", "Just a moment", "دسترسی غیرمجاز", "خطای ۴۰۳ - دسترسی ممنوع"):
+            with self.subTest(text=text):
+                self.response.read.return_value = html(TITLES[0], text)
+                row = check.probe(0)
+                self.assertEqual(row["outcome"], "UNEXPECTED_CONTENT")
+                self.assertTrue(row["manual_review"])
+                self.assertFalse(row["expected_content"])
+                self.assertNotIn("sha256", row)
+
+    def test_challenge_and_server_errors_in_body(self):
+        for text in ('<div id="cf-chl-test">wait</div>', "HTTP 503", "خطا ۴۰۴", "Page not found"):
+            self.response.read.return_value = html(TITLES[0], text)
+            self.assertEqual(self.outcome(), "UNEXPECTED_CONTENT")
+
+    def test_years_in_titles(self):
+        for year in ("1405", "۱۴۰۵", "١٤٠٥", "1403", "1500"):
+            self.response.read.return_value = html("مرکز تقویم دانشگاه تهران " + year)
+            self.assertEqual(check.probe(6)["outcome"], "SUCCESS")
+
+    def test_actual_status_codes_in_title(self):
+        for code in ("403", "۴۰۵", "500", "۵۰۳"):
+            self.response.read.return_value = html("بورس تهران - " + code)
+            self.assertEqual(self.outcome(), "UNEXPECTED_CONTENT")
+
+    def test_visible_text_only(self):
+        self.response.read.return_value = html(TITLES[0], "<script>captcha</script><!--Forbidden--> بازار")
+        self.assertEqual(self.outcome(), "SUCCESS")
+        self.response.read.return_value = html(TITLES[0], "<script>market</script>")
+        self.assertEqual(self.outcome(), "UNEXPECTED_CONTENT")
+
+    def test_cross_resource_matrix(self):
+        for i, body in enumerate([html(t) for t in TITLES] + [pdf()]):
+            self.response.read.return_value = body
+            self.response.headers.replace_header("Content-Type", "application/pdf" if i == 7 else "text/html")
+            for j in range(8):
+                with self.subTest(document=i, destination=j):
+                    row = check.probe(j)
+                    self.assertEqual(row["outcome"], "SUCCESS" if i == j else "UNEXPECTED_CONTENT")
+
+    def test_generic_and_substring_titles(self):
+        for title in ("بورس", "بازار سرمایه", "Swagger UI", "TSETMC", "notse", "فرابورس", "بورس تهران - سنا"):
+            self.response.read.return_value = html(title)
+            self.assertEqual(self.outcome(), "UNEXPECTED_CONTENT")
+        self.response.read.return_value = html("TSETMC")
+        self.assertFalse(check.probe(4)["expected_content"])
+
+    def test_pdf_rejects_marker_only_and_corruption(self):
+        self.response.headers.replace_header("Content-Type", "application/pdf")
+        for data in (b"%PDF-1.7\nnot a document obj\n%%EOF", b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n",
+                     pdf()[:-8], pdf().replace(b"/Root", b"/Fake"), pdf().replace(b"xref\n0", b"nope\n0"),
+                     pdf().split(b"startxref")[0] + b"startxref\n999999\n%%EOF"):
+            self.response.read.return_value = data
+            self.assertEqual(check.probe(7)["outcome"], "UNEXPECTED_CONTENT")
+
+    def test_pdf_cross_reference_stream(self):
+        data = pdf().split(b"xref")[0]
+        stream = (b"4 0 obj\n<< /Type /XRef /Size 5 /Root 1 0 R /W [1 2 1] /Length 20 >>\nstream\n"
+                  + bytes(20) + b"\nendstream\nendobj\nstartxref\n%d\n%%%%EOF" % len(data))
+        self.assertTrue(check.expected(data + stream, "application/pdf", ()))
+
+    def test_json_contract_with_wrong_content(self):
+        report = json.loads(self.output("--check", "--json"))
+        self.assertEqual((report["successful"], report["failed"], report["inconclusive"]), (1, 0, 7))
+        fields = {"source", "utc", "tehran", "tls", "http_status", "content_type", "bytes_read",
+                  "outcome", "expected_content", "manual_review", "duration_ms"}
+        for i, row in enumerate(report["results"]):
+            self.assertEqual(set(row), fields | ({"sha256"} if i == 0 else set()))
 
     def test_403(self):
         self.assertEqual(self.outcome(403), "HTTP_403")
@@ -154,6 +248,7 @@ class DiagnosticTests(unittest.TestCase):
 
     def test_isolation_and_json(self):
         self.conn.connect.side_effect = [OSError("private"), *([None] * 7)]
+        self.response.read.side_effect = [html(t) for t in TITLES[1:]] + [PAGE]
         report = json.loads(self.output("--check", "--json"))
         self.assertEqual(self.factory.call_count, 8)
         self.assertEqual(self.conn.request.call_count, 7)

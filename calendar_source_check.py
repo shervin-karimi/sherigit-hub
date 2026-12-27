@@ -4,7 +4,8 @@ import argparse
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from hashlib import sha256
-from html import unescape
+from html.parser import HTMLParser
+import unicodedata
 from http.client import HTTPSConnection
 import json
 import re
@@ -17,13 +18,15 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 RESOURCES = (
-    ("بورس تهران", "https://www.tse.ir/", ("بورس", "tehran stock", "tse")),
+    ("بورس تهران", "https://www.tse.ir/",
+     ("بورس تهران", "بورس اوراق بهادار تهران", "tehran stock exchange", "tehran securities exchange", "tse")),
     ("فرابورس", "https://www.ifb.ir/", ("فرابورس", "fara bourse", "ifb")),
-    ("سازمان بورس", "https://www.seo.ir/", ("بورس", "securities", "seo")),
-    ("تابلوی بازار", "https://www.tsetmc.com/", ("بورس", "tsetmc")),
-    ("مستندات", "https://api.tsetmc.com/docs/", ("swagger", "redoc", "tsetmc", "openapi")),
-    ("سنا", "https://www.sena.ir/", ("سنا", "بازار سرمایه", "sena")),
-    ("مرکز تقویم", "https://calendar.ut.ac.ir/", ("تقویم", "calendar")),
+    ("سازمان بورس", "https://www.seo.ir/", ("سازمان بورس", "securities and exchange organization", "seo")),
+    ("تابلوی بازار", "https://www.tsetmc.com/", ("مدیریت فناوری بورس تهران", "tsetmc")),
+    ("مستندات", "https://api.tsetmc.com/docs/", ("swagger", "redoc", "openapi", "مستندات", "docs", "documentation")),
+    ("سنا", "https://www.sena.ir/", ("سنا", "sena", "senanews")),
+    ("مرکز تقویم", "https://calendar.ut.ac.ir/",
+     ("مرکز تقویم", "calendar center", "calendar centre", "تقویم دانشگاه تهران")),
     ("تقویم ۱۴۰۵", "https://calendar.ut.ac.ir/documents/2139738/7092644/Calendar-1405.pdf/"
      "64228cbb-f4de-dc32-4d2b-57db3c8e322f?t=1761972997587", ()),
 )
@@ -49,23 +52,114 @@ def deadline():
         signal.signal(signal.SIGALRM, previous)
 
 
+class PageText(HTMLParser):
+    """Collect title and body separately, ignoring comments and executable text."""
+
+    def __init__(self):
+        super().__init__()
+        self.titles = []
+        self.body = []
+        self.active = None
+        self.hidden = 0
+        self.started = self.finished = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style", "template"):
+            self.hidden += 1
+        elif not self.hidden:
+            if tag == "html":
+                self.started = True
+            elif tag == "title":
+                self.titles.append([])
+                self.active = self.titles[-1]
+            elif tag == "body":
+                self.active = self.body
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "template"):
+            self.hidden = max(0, self.hidden - 1)
+        elif not self.hidden:
+            if tag in ("body", "title"):
+                self.active = None
+            if tag == "html":
+                self.finished = True
+
+    def handle_data(self, data):
+        if self.active is not None and not self.hidden:
+            self.active.append(data)
+
+
+def normalized(parts):
+    value = unicodedata.normalize("NFKC", " ".join(parts)).casefold()
+    return " ".join(value.translate(str.maketrans("يكى۰۱۲۳۴۵۶۷۸۹", "یکی0123456789",
+                                                 "\u200e\u200fـ")).replace("\u200c", " ").split())
+
+
+def matches(title, markers):
+    return any(re.search(r"(?<!\w)" + re.escape(m) + r"(?!\w)", title) for m in markers)
+
+
+def source_title(title, markers):
+    # A technology-company title can contain the full exchange name.
+    board, docs = RESOURCES[3][2], RESOURCES[4][2]
+    if matches(title, docs):
+        return markers == docs and (matches(title, board) or "tsetmc.com" in title)
+    if matches(title, board):
+        return markers == board
+    identities = [m for _, _, m in RESOURCES if m and matches(title, m)]
+    return identities == [markers]
+
+
+def plausible_pdf(body):
+    """Check PDF framing and the last cross-reference pointer, without decoding streams."""
+    if not re.match(rb"%PDF-(?:1\.[0-7]|2\.0)[ \t]*[\r\n]", body):
+        return False
+    if re.search(rb"(?i)<(?:!doctype\s+html|html|body)\b", body[:1024]):
+        return False
+    tail = re.search(rb"\bstartxref\s+([0-9]{1,10})\s+%%EOF\s*\Z", body[-1024:])
+    if not tail or not re.search(rb"(?m)^[0-9]+[ \t]+[0-9]+[ \t]+obj\b", body):
+        return False
+    offset = int(tail[1])
+    if not 8 <= offset < len(body) or b"endobj" not in body[:offset]:
+        return False
+    section = body[offset:]
+    if re.match(rb"xref\s+\d+\s+\d+\s+\d{10} \d{5} [nf]\b", section):
+        return (b"trailer" in section and re.search(rb"/Root\s+\d+\s+\d+\s+R\b", section) is not None
+                and re.search(rb"/Size\s+\d+\b", section) is not None)
+    return (re.match(rb"\d+\s+\d+\s+obj\s*<<", section) is not None
+            and all(re.search(pattern, section[:4096]) for pattern in
+                    (rb"/Type\s*/XRef\b", rb"/Size\s+\d+\b", rb"/W\s*\[", rb"/Root\s+\d+\s+\d+\s+R\b"))
+            and b"stream" in section and b"endstream" in section and b"endobj" in section)
+
+
 def expected(body, mime, markers):
     if not markers:
-        return (mime == "application/pdf" and body.startswith(b"%PDF-")
-                and b" obj" in body and body.rstrip().endswith(b"%%EOF"))
-    if mime not in HTML:
+        return mime == "application/pdf" and plausible_pdf(body)
+    if mime not in HTML or b"cf-chl-" in body.lower():
         return False
-    page = unescape(body.decode("utf-8", "replace")).casefold()
-    title = re.search(r"<title\b[^>]*>([^<]{1,512})</title\s*>", page)
-    if not title or not re.search(r"<html\b", page) or "</html>" not in page:
+    page = PageText()
+    try:
+        page.feed(body.decode("utf-8-sig"))
+        page.close()
+    except (UnicodeError, ValueError, AssertionError):
         return False
-    if re.search(r"error|forbidden|blocked|denied|captcha|just a moment|unavailable|"
-                 r"not found|login|sign in|[45]\d\d|خطا|محدود|مسدود|ورود", title[1]):
+    if not page.started or not page.finished or len(page.titles) != 1:
         return False
-    if any(word in page for word in ("access denied", "request rejected", "verify you are human",
-                                     "cf-chl-", "just a moment", "403 forbidden", "دسترسی غیرمجاز", "دسترسی شما مسدود")):
+    title, text = normalized(page.titles[0]), normalized(page.body)
+    if not text or not 1 <= len(title) <= 512:
         return False
-    return any(marker in title[1] for marker in markers)
+    if re.search(r"\b(?:error|blocked|denied|unavailable|login|[45]\d\d)\b|"
+                 r"not found|sign in|خطا|محدود|مسدود|ورود", title):
+        return False
+    if re.search(r"forbidden|access denied|request (?:rejected|blocked)|verify you are human|"
+                 r"enable cookies|enable javascript and cookies|captcha|just a moment|"
+                 r"service unavailable|too many requests|bad gateway|internal server error|"
+                 r"page not found|temporarily unavailable|(?:http|error|خطا)\s*[:\-]?\s*[45]\d\d\b|"
+                 r"دسترسی به این صفحه امکان ندارد|صفحه مورد نظر یافت نشد|"
+                 r"دسترسی.{0,60}(?:غیرمجاز|غیر مجاز|مسدود|ممنوع|محدود|امکان پذیر نیست|وجود ندارد|ندارید)|"
+                 r"کوکی.{0,30}فعال|کد امنیتی را وارد", title + " " + text):
+        return False
+    return source_title(title, markers)
 
 
 def inspect_response(response, row, markers):
