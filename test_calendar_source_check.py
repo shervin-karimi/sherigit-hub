@@ -129,6 +129,41 @@ class DiagnosticTests(unittest.TestCase):
                 self.assertFalse(row["expected_content"])
                 self.assertNotIn("sha256", row)
 
+    def test_mandatory_cookie_challenges(self):
+        for message in (
+            "درخواست فعال‌سازی کوکی",
+            "برای ادامه فعال سازی کوکی الزامی است",
+            "لطفاً کوکی‌ها را فعال کنید",
+            "جهت ادامه باید کوکی را فعال کنید",
+            "Please enable cookies",
+            "Cookies must be enabled to continue",
+        ):
+            with self.subTest(message=message):
+                self.response.read.return_value = html(TITLES[0], message)
+                self.assertEqual(self.outcome(), "UNEXPECTED_CONTENT")
+
+    def test_informational_cookie_notices(self):
+        for message in (
+            "این سایت از کوکی استفاده می‌کند.",
+            "این سایت از کوکی استفاده می‌کند. اطلاعیه فعالان بازار",
+            "سیاست استفاده از کوکی",
+            "اطلاعات فعالان بازار سرمایه",
+            "This website uses cookies.",
+            "راهنمای فعال‌سازی کوکی در مرورگر",
+            "کوکی فعال است",
+        ):
+            with self.subTest(message=message):
+                self.response.read.return_value = html(TITLES[0], message)
+                self.assertEqual(self.outcome(), "SUCCESS")
+
+    def test_cookie_normalization_and_order(self):
+        for message in ("درخواست  فعالسازی   كوكي‌ها", "کوکیهای مرورگر را فعال نمایید",
+                        "کوکی‌ ها را فعال‌ کنید", "فعال کردن کوکی برای ادامه الزامی است",
+                        "COOKIES   MUST BE ENABLED", "Please <b>enable</b> cookies"):
+            with self.subTest(message=message):
+                self.response.read.return_value = html(TITLES[0], message)
+                self.assertEqual(self.outcome(), "UNEXPECTED_CONTENT")
+
     def test_challenge_and_server_errors_in_body(self):
         for text in ('<div id="cf-chl-test">wait</div>', "HTTP 503", "خطا ۴۰۴", "Page not found"):
             self.response.read.return_value = html(TITLES[0], text)

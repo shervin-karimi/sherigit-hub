@@ -132,6 +132,17 @@ def plausible_pdf(body):
             and b"stream" in section and b"endstream" in section and b"endobj" in section)
 
 
+# Match a directive or obligation, not nearby words such as فعالان.
+_COOKIE = r"کوکی(?: ?ها(?:ی)?)?(?: مرورگر)?"
+_ACTIVATE = r"فعال(?: ?سازی| کردن)"
+_COOKIE_CHALLENGE = re.compile(
+    rf"\b(?:enable (?:javascript and )?cookies|cookies must be enabled|"
+    rf"{_COOKIE}(?: را)? فعال (?:کنید|نمایید)|"
+    rf"درخواست {_ACTIVATE} {_COOKIE}|"
+    rf"{_ACTIVATE} {_COOKIE}(?: برای ادامه)? (?:الزامی|ضروری|لازم) است)\b"
+)
+
+
 def expected(body, mime, markers):
     if not markers:
         return mime == "application/pdf" and plausible_pdf(body)
@@ -151,13 +162,15 @@ def expected(body, mime, markers):
     if re.search(r"\b(?:error|blocked|denied|unavailable|login|[45]\d\d)\b|"
                  r"not found|sign in|خطا|محدود|مسدود|ورود", title):
         return False
+    if _COOKIE_CHALLENGE.search(text) or _COOKIE_CHALLENGE.search(title):
+        return False
     if re.search(r"forbidden|access denied|request (?:rejected|blocked)|verify you are human|"
-                 r"enable cookies|enable javascript and cookies|captcha|just a moment|"
+                 r"captcha|just a moment|"
                  r"service unavailable|too many requests|bad gateway|internal server error|"
                  r"page not found|temporarily unavailable|(?:http|error|خطا)\s*[:\-]?\s*[45]\d\d\b|"
                  r"دسترسی به این صفحه امکان ندارد|صفحه مورد نظر یافت نشد|"
                  r"دسترسی.{0,60}(?:غیرمجاز|غیر مجاز|مسدود|ممنوع|محدود|امکان پذیر نیست|وجود ندارد|ندارید)|"
-                 r"کوکی.{0,30}فعال|کد امنیتی را وارد", title + " " + text):
+                 r"کد امنیتی را وارد", title + " " + text):
         return False
     return source_title(title, markers)
 
