@@ -95,6 +95,42 @@ def public_link(origin, href, rejected=None):
     return url if len(url) <= 768 else reject("URL_LIMIT")
 
 
+PUBLIC_ROUTE_WORDS = frozenset(
+    "news detail details notice notices announcement announcements document documents "
+    "file files download public market options trading hours calendar reports fa en posts articles "
+    "getfiles getannouncmentfile.aspx".split()
+)
+
+
+def rejected_path_shape(origin, href):
+    """Describe a same-host path using fixed words and placeholders only."""
+    if not href or len(href) > 1024 or re.search(r"[\s\\@;\x00-\x1f\x7f]", href):
+        return "UNSAFE_OR_UNKNOWN"
+    try:
+        target = urlsplit(urljoin(origin, href))
+    except ValueError:
+        return "UNSAFE_OR_UNKNOWN"
+    if target.scheme != "https" or target.netloc.lower() != urlsplit(origin).netloc.lower():
+        return "OTHER_HOST_OR_SCHEME"
+    segments = target.path.strip("/").split("/")
+    shape = []
+    for part in segments[:6]:
+        lower = part.lower()
+        if lower in PUBLIC_ROUTE_WORDS:
+            shape.append(lower)
+        elif re.fullmatch(r"[0-9]{1,8}", part):
+            shape.append("{number}")
+        elif "%" in part:
+            shape.append("{encoded}")
+        elif not part.isascii():
+            shape.append("{unicode}")
+        else:
+            shape.append("{other}")
+    if len(segments) > 6:
+        shape.append("{more}")
+    return "/" + "/".join(shape) + ("?{query}" if target.query else "")
+
+
 def normalize(value):
     text = base.normalized([value]).translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789"))
     return re.sub(r" */ *", "/", text)
@@ -286,6 +322,11 @@ def analyze_html(index, body, row):
         url = public_link(origin, href, row["rejected_links"])
         if url:
             links.setdefault(url, set()).update(hints)
+        else:
+            shape = rejected_path_shape(origin, href)
+            shapes = row["rejected_path_shapes"]
+            if shape in shapes or len(shapes) < 8:
+                shapes[shape] = shapes.get(shape, 0) + 1
     candidates = []
     for url, hints in links.items():
         category = next(name for name in TOPICS if name in hints)
@@ -353,7 +394,7 @@ def probe(index):
     row = dict(**FLAGS, source=name, utc=now.isoformat(), tehran=None, tls="NOT_ESTABLISHED",
                http_status=None, content_type=None, bytes_read=0, truncated=None, sha256=None,
                hash_complete=False, title="", headings=[], visible_content=False, document="UNKNOWN",
-               script_present=False, rejected_links={}, unrelated_links=0,
+               script_present=False, rejected_links={}, rejected_path_shapes={}, unrelated_links=0,
                links=[], link_count=0, options_links=0, topics=[], references=[], documentation_topics=[], reasons=[])
     try:
         with base.deadline():

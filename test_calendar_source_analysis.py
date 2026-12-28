@@ -121,6 +121,23 @@ class AnalysisTests(unittest.TestCase):
                     "https://user:pass@www.tse.ir/news", "//127.0.0.1/news", "/private/token"):
             self.assertFalse(self.page(anchor(url))["links"])
 
+    def test_rejected_shape(self):
+        origin = "https://www.tse.ir/"
+        self.assertEqual(app.rejected_path_shape(origin, "/fa/privateName/1234?token=SECRET"),
+                         "/fa/{other}/{number}?{query}")
+        self.assertEqual(app.rejected_path_shape(origin, "/%.../اختیار"),
+                         "/{encoded}/{unicode}")
+        self.assertEqual(app.rejected_path_shape(origin, "//elsewhere.invalid/news"),
+                         "OTHER_HOST_OR_SCHEME")
+
+    def test_rejected_shapes_are_sanitized(self):
+        row = self.page(anchor("/privateName/news?token=SECRET"))
+        self.assertFalse(row["links"])
+        serialized = str(row)
+        self.assertIn("/{other}/news?{query}", serialized)
+        self.assertNotIn("privateName", serialized)
+        self.assertNotIn("SECRET", serialized)
+
     def test_query(self):
         for q in ("token=abc", "id=1&amp;sig=abc", "session=abc", "id=09121234567"):
             self.assertFalse(self.page(anchor("/news?" + q))["links"])
