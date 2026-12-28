@@ -289,6 +289,68 @@ class AnalysisTests(unittest.TestCase):
             self.cli("--check", "--check")
         self.factory.assert_not_called()
 
+    def test_persian_public_slug(self):
+        from urllib.parse import quote
+        path = "/news/123/اختیار-معامله"
+        row = self.page(anchor(path) + anchor(quote(path)))
+        self.assertEqual(row["link_count"], 1)
+        self.assertEqual(row["links"][0]["url"], "https://www.tse.ir" + quote(path))
+
+    def test_filtered_paths_do_not_leak(self):
+        bad = ["%FF", "%2Fnews", "%00", "%2E%2E", "%252F", "خصوصی", "اختیار-09121111111",
+               "اختیار?token=SECRET", "اختیار%3Fid=3", "اختیار%5Cخبر"]
+        row = self.page("".join(anchor("/news/1/" + x) for x in bad))
+        self.assertEqual(row["links"], [])
+        self.assertEqual(sum(row["rejected_links"].values()), len(bad))
+        for x in ("SECRET", "خصوصی", "09121111111"):
+            self.assertNotIn(x, str(row))
+
+    def test_generic_options_and_funds(self):
+        for text in ("Options", "HTTP OPTIONS", "Investment fund", "صندوق سرمایه‌گذاری",
+                     "دارایی پایه", "مشتقه", "derivatives"):
+            self.assertNotIn("OPTIONS_NOTICE_CANDIDATE", self.page(text)["topics"])
+        for text in ("اختیار معامله", "اختیار خرید", "اختیار فروش", "put options", "option contracts"):
+            self.assertIn("OPTIONS_NOTICE_CANDIDATE", self.page(text)["topics"])
+
+    def test_observed_news_title(self):
+        title = "پایگاه خبری بازار سرمایه ایران"
+        self.assertEqual(self.page(title=title, index=5)["document"], "EXPECTED_HTML")
+        self.assertTrue(self.page(title=title, index=0)["manual_review"])
+        self.assertTrue(self.page("Access denied", title, 5)["manual_review"])
+
+    def test_public_form_wrapper(self):
+        body = '<form><input type="hidden" value="SECRET"><select><option>تعطیلی</option></select>'
+        row = self.page(body + anchor("/news/12") + "</form>")
+        self.assertEqual(row["options_links"], 1)
+        self.assertNotIn("HOLIDAY_CANDIDATE", row["topics"])
+        self.assertNotIn("SECRET", str(row))
+
+    def test_calendar_hints(self):
+        self.response.read.return_value = b'<html><head><meta http-equiv="refresh" content="0;url=SECRET"></head><body>wait<script></script></body></html>'
+        row = app.probe(7)
+        self.assertTrue(row["script_present"])
+        self.assertIn("NO_TITLE", row["reasons"])
+        self.assertIn("META_REFRESH", row["reasons"])
+        self.assertIn("HTML_INSTEAD_OF_PDF", row["reasons"])
+        self.assertNotIn("SECRET", str(row))
+        self.assertEqual(self.conn.request.call_count, 1)
+
+    def test_ifb_only_timeout(self):
+        app.report()
+        self.assertEqual([x.kwargs["timeout"] for x in self.factory.call_args_list],
+                         [6, 10, 6, 6, 6, 6, 6, 6])
+
+    def test_link_diagnostics(self):
+        row = self.page('<base href="/">' + anchor("news/1") + anchor("/news", "خانه"))
+        self.assertEqual(row["unrelated_links"], 1)
+        self.assertEqual(row["rejected_links"], {"BASE_RELATIVE": 1})
+
+    def test_error_body_and_docs_without_financial_context(self):
+        self.assertTrue(self.page("HTTP ۵۰۳")["manual_review"])
+        row = self.page("Options | Market calendar", "Swagger UI", 4)
+        self.assertEqual(row["documentation_topics"], ["MARKET_CALENDAR"])
+        self.assertNotIn("OPTIONS_NOTICE_CANDIDATE", row["topics"])
+
     def test_docs(self):
         text = "Market calendar, trading sessions, supervisor messages, exchange notices, trading schedule, market status, holidays"
         row = self.page(text, "TSETMC API Documentation", 4)

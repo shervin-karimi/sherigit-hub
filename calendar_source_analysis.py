@@ -12,7 +12,7 @@ import socket
 import ssl
 import sys
 import time
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, unquote, quote
 from zoneinfo import ZoneInfo
 
 import calendar_source_check as base
@@ -21,8 +21,8 @@ import calendar_source_check as base
 FLAGS = dict(execution_eligible=False, applied=False, source_verified=False)
 MAX_LINKS, MAX_HEADINGS, MAX_OUTPUT = 6, 4, 65536
 TOPICS = {
-    "OPTIONS_NOTICE_CANDIDATE": r"اختیار ?(?:معامله|خرید|فروش)|مشتقه|دارایی پایه|صندوق سرمایه گذاری|"
-                                r"\b(?:options?|derivatives?|underlying asset|investment fund)\b",
+    "OPTIONS_NOTICE_CANDIDATE": r"اختیار ?(?:معامله|خرید|فروش)|\b(?:call|put|equity|stock|index) options?\b|"
+                                r"\boptions? (?:trading|contracts?|market|expiry|chain)\b",
     "TRADING_HOURS_CANDIDATE": r"زمان ?بندی معاملات|ساعت معاملات|جلسه معاملاتی|تغییر ساعت|تقویم معاملاتی|"
                                r"پیش ?گشایش|حراج پیوسته|trading calendar|change (?:in|of) trading hours|(?:market|trading) (?:calendar|hours|sessions?|schedule)"
                                r"|pre[- ]?opening|continuous auction",
@@ -30,6 +30,7 @@ TOPICS = {
     "SUSPENSION_CANDIDATE": r"تعلیق|توقف معاملات|suspension|trading halt|suspended",
     "REOPENING_CANDIDATE": r"بازگشایی|reopen|resumption|resuming trading",
     "AMENDMENT_CANDIDATE": r"اصلاحیه|ابطال|amendment|cancell?ation|revision|correction",
+    "DERIVATIVES_CANDIDATE": r"مشتقه|\bderivatives?\b",
     "MARKET_NOTICE_CANDIDATE": r"اطلاعیه|مدیریت عملیات بازار|پیام ناظر|وضعیت بازار|"
                                r"supervisor|notices?|announcements?|market status|market operations",
 }
@@ -53,24 +54,45 @@ ROUTE = re.compile(r"(?:news|details?|notices?|announcements?|documents?|files?|
                    r"getfiles|getannouncmentfile|[0-9]{1,8})(?:[.-](?:pdf|aspx|html?|[0-9]{1,8}))*", re.I)
 
 
-def public_link(origin, href):
-    if (not href or len(href) > 256 or href.startswith("#")
-            or re.search(r"[\s\\%@;]", href) or not href.isascii()):
+def public_link(origin, href, rejected=None):
+    """Report only short public routes. Never print rejected URL components."""
+    def reject(code):
+        if rejected is not None:
+            rejected[code] = rejected.get(code, 0) + 1
         return None
+
+    if (not href or len(href) > 1024 or href.startswith("#")
+            or re.search(r"[\s\\@;\x00-\x1f\x7f]", href)):
+        return reject("INVALID_REFERENCE")
     try:
+        raw = urlsplit(href)
+        if "%" in raw.netloc or not raw.netloc.isascii():
+            return reject("INVALID_REFERENCE")
         target = urlsplit(urljoin(origin, href))
     except ValueError:
-        return None
+        return reject("INVALID_REFERENCE")
     if target.scheme != "https" or target.netloc.lower() not in HOSTS:
-        return None
+        return reject("SCHEME_OR_HOST")
     if target.query and not re.fullmatch(r"(?:id|file|newsid|noticeid)=[0-9]{1,8}", target.query, re.I):
-        return None
-    if len(target.geturl()) > 256:
-        return None
+        return reject("QUERY_FILTERED")
     parts = target.path.strip("/").split("/")
-    if len(parts) > 6 or not all(ROUTE.fullmatch(part) for part in parts):
-        return None
-    return target._replace(netloc=target.hostname, fragment="").geturl()
+    if len(parts) > 6:
+        return reject("PATH_FILTERED")
+    for pos, part in enumerate(parts):
+        if part.isascii() and ROUTE.fullmatch(part):
+            continue
+        # A Persian slug must be the final component of a public article path.
+        try:
+            slug = unquote(part, errors="strict")
+        except UnicodeDecodeError:
+            return reject("INVALID_ENCODING")
+        if (pos != len(parts) - 1 or pos == 0 or len(slug) > 96
+                or not re.fullmatch(r"[آ-غف-يپچژکیگءؤئۀ]+(?:[-_\u200c][آ-غف-يپچژکیگءؤئۀ]+)*", slug)
+                or not safe_text(normalize(slug.replace("_", " ")))):
+            return reject("PATH_FILTERED")
+    path = quote(target.path, safe="/%.-_")
+    url = target._replace(netloc=target.hostname, path=path, fragment="").geturl()
+    return url if len(url) <= 768 else reject("URL_LIMIT")
 
 
 def normalize(value):
@@ -128,12 +150,15 @@ class PublicPage(HTMLParser):
         self.login_form = False
         self.script = self.has_base = self.limited = self.closed_html = False
         self.chars = 0
+        self.refresh = False
 
     def handle_starttag(self, tag, attrs):
         if len(self.stack) >= 64 or len(self.items) >= 512:
             self.limited = True
             return
         attrs = dict(attrs)
+        if tag == "meta" and str(attrs.get("http-equiv")).lower() == "refresh":
+            self.refresh = True
         if tag == "base":
             self.has_base = True
         if (tag == "input" and str(attrs.get("type")).lower() == "password"
@@ -142,7 +167,7 @@ class PublicPage(HTMLParser):
         if tag in VOID:
             return
         hidden = (bool(self.stack and self.stack[-1][1]) or tag in
-                  {"script", "style", "template", "iframe", "svg", "form", "textarea", "object"}
+                  {"script", "style", "template", "iframe", "svg", "select", "button", "textarea", "object"}
                   or "hidden" in attrs or str(attrs.get("aria-hidden")).lower() == "true"
                   or re.search(r"display\s*:\s*none|visibility\s*:\s*hidden",
                                attrs.get("style") or "", re.I))
@@ -188,7 +213,11 @@ def page_kind(index, title, text, script):
     if re.search(r"\b(?:login|sign in)\b|ورود به سامانه", title) or re.search(
             r"login required|authentication required|please (?:log|sign) in|ورود الزامی|وارد شوید", combined):
         return "AUTH_REQUIRED"
-    if re.search(r"maintenance|temporarily unavailable|در حال (?:تعمیر|به روز رسانی|بروزرسانی)", combined):
+    if re.search(r"just a moment|request rejected|کد امنیتی را وارد", combined):
+        return "ACCESS_RESTRICTION"
+    if re.search(r"page not found|\bhttp [45]\d\d\b", combined):
+        return "UNKNOWN_HTML"
+    if re.search(r"service unavailable|bad gateway|internal server error|maintenance|temporarily unavailable|در حال (?:تعمیر|به روز رسانی|بروزرسانی)", combined):
         return "MAINTENANCE"
     if re.search(r"enable javascript|javascript (?:is )?required|جاوا ?اسکریپت.{0,32}فعال", combined) or (
             script and len(text) < 24):
@@ -201,6 +230,8 @@ def page_kind(index, title, text, script):
         if re.search(r"swagger|openapi|redoc|api documentation|مستندات", combined):
             return "GENERIC_DOCUMENTATION"
         return "UNKNOWN_HTML"
+    if index == 5 and title == "پایگاه خبری بازار سرمایه ایران":
+        return "EXPECTED_HTML"
     if index != 7 and base.source_title(title, base.RESOURCES[index][2]):
         return "EXPECTED_HTML"
     return "UNEXPECTED_HTML"
@@ -213,6 +244,12 @@ def analyze_html(index, body, row):
     title, text = (normalize(" ".join(parts)) for parts in (page.title, page.text))
     row.update(title=safe_text(title), visible_content=bool(text), references=references(text),
                document=page_kind(index, title, text, page.script), topics=topics(text))
+    if page.refresh:
+        row["reasons"].append("META_REFRESH")
+    if not title:
+        row["reasons"].append("NO_TITLE")
+    if page.script:
+        row["script_present"] = True
     if page.login_form and row["document"] not in RESTRICTED:
         row["document"] = "AUTH_REQUIRED"
     if not page.closed_html:
@@ -234,6 +271,8 @@ def analyze_html(index, body, row):
         label = normalize(" ".join(parts))
         hints = topics(label)
         if not hints:
+            if tag == "a":
+                row["unrelated_links"] += 1
             continue
         if tag in HEADINGS:
             heading = safe_text(label)
@@ -241,8 +280,10 @@ def analyze_html(index, body, row):
                 row["headings"].append(heading)
             continue
         if page.has_base and not (href or "").startswith("https://"):
+            counts = row["rejected_links"]
+            counts["BASE_RELATIVE"] = counts.get("BASE_RELATIVE", 0) + 1
             continue
-        url = public_link(origin, href)
+        url = public_link(origin, href, row["rejected_links"])
         if url:
             links.setdefault(url, set()).update(hints)
     candidates = []
@@ -312,6 +353,7 @@ def probe(index):
     row = dict(**FLAGS, source=name, utc=now.isoformat(), tehran=None, tls="NOT_ESTABLISHED",
                http_status=None, content_type=None, bytes_read=0, truncated=None, sha256=None,
                hash_complete=False, title="", headings=[], visible_content=False, document="UNKNOWN",
+               script_present=False, rejected_links={}, unrelated_links=0,
                links=[], link_count=0, options_links=0, topics=[], references=[], documentation_topics=[], reasons=[])
     try:
         with base.deadline():
@@ -319,7 +361,7 @@ def probe(index):
             target = urlsplit(url)
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             context.load_default_certs()
-            with closing(HTTPSConnection(target.hostname, timeout=base.SOCKET_SECONDS, context=context)) as conn:
+            with closing(HTTPSConnection(target.hostname, timeout=10 if index == 1 else base.SOCKET_SECONDS, context=context)) as conn:
                 conn.connect()
                 row["tls"] = "VALIDATED"
                 conn.request("GET", target.path + ("?" + target.query if target.query else ""))
