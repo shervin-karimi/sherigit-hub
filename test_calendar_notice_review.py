@@ -172,6 +172,35 @@ class NoticeTests(unittest.TestCase):
         self.assertIn("FUND_UNDERLYING_TEXT", row["scope_hints"])
         self.assertNotIn("STOCK_UNDERLYING_TEXT", row["scope_hints"])
 
+    def test_seconds_are_not_session_times(self):
+        for text in ("زمان ثبت 09:10:30 تا 13:15:00", "۰۹:۱۰:۳۰ الی ۱۳:۱۵:۰۰",
+                     "09:10 : 30 تا 13:15 : 00", "09:10:30.123", "12:45:59"):
+            with self.subTest(text=text):
+                self.set_html(text)
+                self.probe(time_ranges=[], time_points=[])
+
+    def test_mixed_precision_preserves_independent_minutes(self):
+        self.set_html("ثبت 09:10:30 تا 13:15 و بازار ۹:۰۰ تا ۱۲:۳۰")
+        self.probe(time_points=["09:00", "12:30", "13:15"], time_ranges=["09:00-12:30"])
+
+    def test_persian_error_has_no_notice_clues(self):
+        for error in ("صفحه مورد نظر یافت نشد", "صفحهٔ موردنظر پیدا نشد",
+                      "صفحه درخواستی وجود ندارد", "خطای ۴۰۴", "خطا: ۵۰۳"):
+            with self.subTest(error=error):
+                self.set_html(error + " ۱۴۰۵/۱۰/۰۸ اختیار معامله 09:00 تا 13:00")
+                self.probe(document="UNKNOWN_HTML", references=[], scope_hints=[],
+                           time_points=[], time_ranges=[], topics=[])
+
+    def test_hidden_notice_is_ignored(self):
+        self.set_html('<div style="opacity:0"><b>اختیار معامله ۱۴۰۵/۱۰/۰۸ 09:00 تا 13:00</b></div>'
+                      'اطلاعیه ۱۰:۰۰ تا ۱۱:۰۰')
+        self.probe(references=[], scope_hints=[], time_points=["10:00", "11:00"],
+                   time_ranges=["10:00-11:00"])
+
+    def test_label_colon_keeps_minute_precision(self):
+        self.set_html("ساعت:09:00 تا 13:00")
+        self.probe(time_points=["09:00", "13:00"], time_ranges=["09:00-13:00"])
+
     def test_bad_clock(self):
         self.set_html("13:00 تا 09:00 و 25:00 و 12:99")
         self.probe(time_ranges=[], time_points=["09:00", "13:00"])

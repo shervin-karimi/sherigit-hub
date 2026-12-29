@@ -234,6 +234,28 @@ class AnalysisTests(unittest.TestCase):
         for value in ("secret", "/home", "example.org"):
             self.assertNotIn(value, str(row).lower())
 
+    def test_invisible_subtrees(self):
+        for style in ("opacity:0", "OPACITY: 0.00 !important;", "opacity: .0%", "opacity:0/**/;",
+                      "visibility:collapse", "content-visibility: hidden", "display: none !important"):
+            with self.subTest(style=style):
+                row = self.page(f'<div style="{style}"><h2>تعطیلی</h2>' + anchor("/news/21")
+                                + '<input type="password">۱۴۰۵/۱۰/۰۸</div>خبر')
+                self.assertEqual(row["document"], "EXPECTED_HTML")
+                self.assertFalse(row["topics"] or row["links"] or row["references"] or row["headings"])
+
+    def test_nonzero_opacity_is_visible(self):
+        for style in ("opacity:0.1", "opacity:0.01%", "--opacity:0", "fill-opacity:0"):
+            with self.subTest(style=style):
+                self.assertTrue(self.page(f'<div style="{style}">' + anchor("/news/21") + "</div>")["links"])
+
+    def test_missing_page_does_not_export_notice(self):
+        row = self.page("صفحه مورد نظر یافت نشد ۱۴۰۵/۱۰/۰۸ " + anchor("/news/21"))
+        self.assertTrue(row["manual_review"])
+        self.assertFalse(row["topics"] or row["links"] or row["references"])
+
+    def test_error_pattern_does_not_match_notice_year(self):
+        self.assertEqual(self.page("اطلاعیه اصلاح خطای سال ۱۴۰۵")["document"], "EXPECTED_HTML")
+
     def test_hidden(self):
         for attr in ("hidden", 'style="display:none"', 'aria-hidden="true"'):
             row = self.page(f"<div {attr}>" + anchor("/news") + "</div>بازار")

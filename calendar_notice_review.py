@@ -30,7 +30,7 @@ NOTICE_URLS = tuple(
 EVIDENCE_DIR = "notice-evidence"
 LIMIT = base.LIMIT
 PDF_HEADER = re.compile(rb"%PDF-(?:1\.[0-7]|2\.0)[ \t]*[\r\n]")
-CLOCK = r"(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d)"
+CLOCK = r"(?<!\d)(?<!\d:)([01]?\d|2[0-3]):([0-5]\d)(?!\d|:\d)"
 CLOCK_RANGE = CLOCK + r"\s*(?:تا|الی|الى|to|[-–—])\s*" + CLOCK
 SCOPE_PATTERNS = {
     "OPTIONS_TEXT": r"اختیار ?(?:معامله|خرید|فروش)|\b(?:equity|stock|call|put) options?\b",
@@ -62,9 +62,11 @@ def html_hints(body, row):
     row["topics"] = analysis.topics(text)
     row["scope_hints"] = [name for name, pattern in SCOPE_PATTERNS.items()
                           if re.search(pattern, text)]
-    times = sorted({f"{int(h):02d}:{m}" for h, m in re.findall(CLOCK, text)})
+    # Keep seconds attached to their timestamp so neither half can match HH:MM.
+    clock_text = re.sub(r"(?<=\d) ?: ?(?=\d)", ":", text)
+    times = sorted({f"{int(h):02d}:{m}" for h, m in re.findall(CLOCK, clock_text)})
     ranges = set()
-    for h1, m1, h2, m2 in re.findall(CLOCK_RANGE, text):
+    for h1, m1, h2, m2 in re.findall(CLOCK_RANGE, clock_text):
         start, end = f"{int(h1):02d}:{m1}", f"{int(h2):02d}:{m2}"
         if start < end:
             ranges.add(f"{start}-{end}")

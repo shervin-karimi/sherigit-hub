@@ -178,6 +178,23 @@ VOID = set("area base br col embed hr img input link meta param source track wbr
 HEADINGS = set("h1 h2 h3 h4 h5 h6".split())
 
 
+def explicitly_hidden(attrs):
+    """Recognize common inline hiding rules without rendering CSS."""
+    if "hidden" in attrs or str(attrs.get("aria-hidden")).strip().lower() == "true":
+        return True
+    style = re.sub(r"/\*.*?\*/", "", attrs.get("style") or "", flags=re.S)
+    for declaration in style.lower().split(";"):
+        key, _, value = declaration.partition(":")
+        value = re.sub(r"!\s*important\s*$", "", value).strip()
+        key = key.strip()
+        if ((key == "display" and value == "none")
+                or (key == "visibility" and value in ("hidden", "collapse"))
+                or (key == "content-visibility" and value == "hidden")
+                or (key == "opacity" and re.fullmatch(r"[+-]?(?:0+|0*\.0+)%?", value))):
+            return True
+    return False
+
+
 class PublicPage(HTMLParser):
     def __init__(self):
         super().__init__()
@@ -197,16 +214,13 @@ class PublicPage(HTMLParser):
             self.refresh = True
         if tag == "base":
             self.has_base = True
-        if (tag == "input" and str(attrs.get("type")).lower() == "password"
-                and "hidden" not in attrs and not any(t in ("template", "script") for t, _, _ in self.stack)):
+        hidden = (bool(self.stack and self.stack[-1][1]) or tag in
+                  {"script", "style", "template", "iframe", "svg", "select", "button", "textarea", "object"}
+                  or explicitly_hidden(attrs))
+        if tag == "input" and not hidden and str(attrs.get("type")).lower() == "password":
             self.login_form = True
         if tag in VOID:
             return
-        hidden = (bool(self.stack and self.stack[-1][1]) or tag in
-                  {"script", "style", "template", "iframe", "svg", "select", "button", "textarea", "object"}
-                  or "hidden" in attrs or str(attrs.get("aria-hidden")).lower() == "true"
-                  or re.search(r"display\s*:\s*none|visibility\s*:\s*hidden",
-                               attrs.get("style") or "", re.I))
         if tag == "script" and not (self.stack and self.stack[-1][1]):
             self.script = True
         label = None
@@ -251,7 +265,9 @@ def page_kind(index, title, text, script):
         return "AUTH_REQUIRED"
     if re.search(r"just a moment|request rejected|کد امنیتی را وارد", combined):
         return "ACCESS_RESTRICTION"
-    if re.search(r"page not found|\bhttp [45]\d\d\b", combined):
+    if re.search(r"page not found|\bhttp [45]\d\d\b|"
+                 r"صفحه[ٔی]? (?:ی )?(?:(?:مورد ?نظر|درخواستی) )?(?:(?:یافت|پیدا) نشد|وجود ندارد)|"
+                 r"(?:کد )?خطا(?:ی)?\s*[:\-]?\s*[45]\d\d\b", combined):
         return "UNKNOWN_HTML"
     if re.search(r"service unavailable|bad gateway|internal server error|maintenance|temporarily unavailable|در حال (?:تعمیر|به روز رسانی|بروزرسانی)", combined):
         return "MAINTENANCE"
@@ -298,7 +314,9 @@ def analyze_html(index, body, row):
         row["reasons"].append("PARSE_LIMIT")
     if title and not row["title"]:
         row["reasons"].append("TITLE_FILTERED")
-    if row["document"] in RESTRICTED:
+    if row["document"] in RESTRICTED or row["document"] == "UNKNOWN_HTML":
+        row["references"] = []
+        row["documentation_topics"] = []
         row["topics"] = []
         return
     origin = base.RESOURCES[index][1]
