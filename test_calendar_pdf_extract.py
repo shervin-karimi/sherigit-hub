@@ -252,6 +252,120 @@ class ExtractionTests(unittest.TestCase):
             result = app.extract_clues(TEXT.replace(SCOPE, heading), 3)
             self.assertEqual(result["classification"], "REGULAR_RULE_CANDIDATE")
 
+    def assert_no_fund_scope_match(self, text, count=3):
+        result = app.extract_clues(text, count)
+        self.assertFalse(result["hours_rows"][0]["scope_heading_match"])
+        self.assertIsNone(result["hours_rows"][0]["scope_heading_basis"])
+        self.assertNotEqual(result["classification"], "REGULAR_RULE_CANDIDATE")
+
+    def test_fund_heading_explicit_conflicting_ticker_cannot_bind(self):
+        for suffix in (" اول فرابورس (نماددیگر)", " اول فرابورس )نماددیگر(",
+                       " (امتیاز) (نماددیگر)", " (امتیاز", " امتیاز)"):
+            with self.subTest(suffix=suffix):
+                self.assert_no_fund_scope_match(TEXT.replace(SCOPE, SCOPE.rstrip() + suffix + "\n"))
+
+    def test_fund_launch_conflicting_ticker_or_name_cannot_bind(self):
+        for suffix in (" دیگر (نماددیگر)", " امتیاز اول فرابورس (نماددیگر)",
+                       "\nدیگر )نماددیگر(", " امتیاز اول فرابورس (امتیاز)"):
+            with self.subTest(suffix=suffix):
+                # Last variant has a different full fund name in the table;
+                # agreement on a token or ticker alone must not replace it.
+                title = HEADER.rstrip() + suffix + "\n"
+                heading = SCOPE if "اول فرابورس (امتیاز)" not in suffix else SCOPE.replace(
+                    "امتیاز", "امتیاز دوم فرابورس (امتیاز)")
+                self.assert_no_fund_scope_match(TEXT.replace(HEADER, title).replace(SCOPE, heading))
+
+    def test_split_fund_expiry_is_not_treated_as_unrestricted(self):
+        for delimiter in ("سر رسید", "سر رسیدهای", "سر\u200cرسیدهای"):
+            for label in ("دی ماه سال 1406", "بهمن و اسفند ماه سال 1406"):
+                with self.subTest(delimiter=delimiter, label=label):
+                    self.assert_no_fund_scope_match(TEXT.replace(
+                        SCOPE, SCOPE.rstrip() + " در " + delimiter + " " + label + "\n"))
+
+    def test_joined_mixed_scope_markers_still_block_fund_binding(self):
+        for other in ("و سهام\u200cشرکت دیگر", "و سهامشرکت دیگر", "و صندوق\u200cدیگر",
+                      "و\u200cسهام\u200cشرکت\u200cدیگر", "و\u200cسهام"):
+            with self.subTest(other=other):
+                heading = SCOPE.rstrip() + " " + other + "\n"
+                self.assert_no_fund_scope_match(TEXT.replace(SCOPE, heading))
+                title = HEADER.rstrip() + " امتیاز " + other + "\n"
+                self.assert_no_fund_scope_match(TEXT.replace(HEADER, title).replace(SCOPE, heading))
+
+    def test_invalid_additional_period_row_is_not_silently_discarded(self):
+        for extra in ("1405/10/09 لغایت 1405/12/31 دوره معاملاتی",
+                      "نامشخص دوره معاملاتی", "دوره معاملاتی",
+                      "1405/10/09 لغایت 1405/12/31 دوره معاملاتی توضیح",
+                      "دوره معاملاتی نامشخص"):
+            with self.subTest(extra=extra):
+                result = app.extract_clues(TEXT.replace(SERIES_A, SERIES_A + extra + "\n"), 3)
+                self.assertIn("MALFORMED_SERIES_ROW", result["reasons"])
+                self.assertNotEqual(result["classification"], "REGULAR_RULE_CANDIDATE")
+                self.assertFalse(result["hours_rows"][0]["scope_heading_match"])
+
+    def test_invalid_additional_symbol_row_is_not_silently_discarded(self):
+        for extra in ("??? نماد معاملاتی دارایی پایه",
+                      "نماد معاملاتی دارایی پایه",
+                      "??? نماد معاملاتی دارایی پایه توضیح",
+                      "نماد معاملاتی دارایی پایه ???",
+                      "ا"*1025 + " نماد معاملاتی دارایی پایه"):
+            with self.subTest(extra=extra):
+                result = app.extract_clues(TEXT.replace(SERIES_A, SERIES_A + extra + "\n"), 3)
+                self.assertIn("MALFORMED_SERIES_ROW", result["reasons"])
+                self.assertNotEqual(result["classification"], "REGULAR_RULE_CANDIDATE")
+                self.assertFalse(result["hours_rows"][0]["scope_heading_match"])
+
+    def test_duplicate_valid_series_rows_are_ambiguous(self):
+        for repeat in SERIES_A.splitlines():
+            result = app.extract_clues(TEXT.replace(SERIES_A, SERIES_A + repeat + "\n"), 3)
+            self.assertIn("UNPAIRED_OR_AMBIGUOUS_SERIES_ROW", result["reasons"])
+            self.assertNotEqual(result["classification"], "REGULAR_RULE_CANDIDATE")
+            self.assertFalse(result["hours_rows"][0]["scope_heading_match"])
+
+    def test_malformed_series_on_other_page_blocks_scope(self):
+        text = HEADER + SERIES_A + "\f" + SERIES_B + "\f??? نماد معاملاتی دارایی پایه\f" + SCOPE + HOURS + "\f"
+        result = app.extract_clues(text, 4)
+        self.assertIn("MALFORMED_SERIES_ROW", result["reasons"])
+        self.assertFalse(result["hours_rows"][0]["scope_heading_match"])
+        self.assertNotEqual(result["classification"], "REGULAR_RULE_CANDIDATE")
+
+    def test_named_fund_with_consistent_title_heading_and_ticker_binds(self):
+        for symbol_field in ("(امتیاز)", ")امتیاز("):
+            title = HEADER.rstrip() + "\nامتیاز اول فرابورس " + symbol_field + "\n"
+            heading = SCOPE.rstrip() + " اول فرابورس " + symbol_field + " در سر رسیدهای بهمن و اسفند ماه سال 1405\n"
+            result = app.extract_clues(TEXT.replace(HEADER, title).replace(SCOPE, heading), 3)
+            self.assertEqual(result["classification"], "REGULAR_RULE_CANDIDATE")
+            self.assertTrue(result["hours_rows"][0]["scope_heading_match"])
+
+    def test_named_fund_consistent_plain_title_and_heading_binds(self):
+        title = HEADER.rstrip() + " امتیاز اول فرابورس\n"
+        heading = SCOPE.rstrip() + " اول فرابورس\n"
+        result = app.extract_clues(TEXT.replace(HEADER, title).replace(SCOPE, heading), 3)
+        self.assertEqual(result["classification"], "REGULAR_RULE_CANDIDATE")
+
+    def test_present_fund_name_row_must_not_contradict_titles(self):
+        title = HEADER.rstrip() + " امتیاز اول فرابورس (امتیاز)\n"
+        heading = SCOPE.rstrip() + " اول فرابورس (امتیاز)\n"
+        named = TEXT.replace(HEADER, title).replace(SCOPE, heading)
+        valid = named.replace(SERIES_A, "صندوق امتیاز اول فرابورس نام صندوق\n" + SERIES_A)
+        self.assertEqual(app.extract_clues(valid, 3)["classification"], "REGULAR_RULE_CANDIDATE")
+        for row in ("صندوق دیگر نام صندوق", "امتیاز اول فرابورس (نماددیگر) نام صندوق",
+                    "نام صندوق"):
+            self.assert_no_fund_scope_match(named.replace(SERIES_A, row + "\n" + SERIES_A))
+
+    def test_generic_fund_title_requires_explicit_ticker_or_bare_symbol(self):
+        long_name = SCOPE.rstrip() + " اول فرابورس"
+        self.assert_no_fund_scope_match(TEXT.replace(SCOPE, long_name + "\n"))
+        confirmed = TEXT.replace(SCOPE, long_name + " (امتیاز)\n")
+        self.assertEqual(app.extract_clues(confirmed, 3)["classification"], "REGULAR_RULE_CANDIDATE")
+
+    def test_malformed_stock_row_blocks_scope_too(self):
+        for extra in ("??? نماد معاملاتی دارایی پایه",
+                      "1405/10/12 لغایت 1405/12/31 دوره معاملاتی"):
+            result = app.extract_clues(STOCK_TEXT.replace(STOCK_SERIES, STOCK_SERIES + extra + "\n"), 2)
+            self.assertIn("MALFORMED_SERIES_ROW", result["reasons"])
+            self.assertFalse(result["hours_rows"][0]["scope_heading_match"])
+            self.assertNotEqual(result["classification"], "REGULAR_RULE_CANDIDATE")
+
     def test_unrelated_section_cannot_inherit_preceding_heading(self):
         for other in ("جدول زمان معامله برای قراردادهای دیگر\n",
                       "اطلاعات بازار سهام دیگر\n",

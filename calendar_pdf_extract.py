@@ -48,6 +48,9 @@ WEEKDAYS = re.compile(r"شنبه\s+تا\s+چهارشنبه")
 SYMBOL_ROW = re.compile(r"^(.{1,64})\s+نماد معاملاتی دارایی پایه\s*$")
 PERIOD_ROW = re.compile(r"^" + DATE_PATTERN + r"\s*(?:لغایت|تا)\s*" + DATE_PATTERN
                         + r"\s+دوره معاملاتی\s*$")
+SYMBOL_LABEL = "نماد معاملاتی دارایی پایه"
+PERIOD_LABEL = "دوره معاملاتی"
+FUND_NAME_ROW = re.compile(r"^(.{1,192})\s+نام صندوق(?: سرمایه گذاری)?$")
 ISSUER_ROW = re.compile(r"^(.{1,96})\s+نام شرکت\s*$")
 PERSIAN_NAME = re.compile(r"[\u0621-\u063a\u0641-\u064a\u067e\u0686\u0698"
                           r"\u06a9\u06af\u06cc]+(?: [\u0621-\u063a\u0641-\u064a"
@@ -62,6 +65,18 @@ TABLE_DETAIL = re.compile(
     r"(?:اندازه قرارداد|اندازه هر قرارداد)|"
     r"(?:اروپایی|آمریکایی)\s+(?:سبک اعمال|نوع اعمال)|"
     r"(?:خرید|فروش|خرید و فروش)\s+نوع اختیار معامله)")
+FUND_LAUNCH_PREFIX = re.compile(
+    r"^اطلاعیه آغاز دوره معاملاتی قراردادهای اختیار معامله خرید و فروش "
+    r"واحدهای (?:سرمایه گذاری )?صندوق(?:\s+|$)")
+FUND_TABLE_PREFIX = re.compile(
+    r"^سایر مشخصات (?:نمادهای )?قراردادهای اختیار معامله "
+    r"(?:خرید و فروش )?(?:واحدهای (?:سرمایه گذاری )?)?صندوق\s+")
+FUND_TABLE_SUFFIX = re.compile(
+    r"\s*به شرح جدول (?:زیر|ذیل)\s+(?:می ?باشد|است)\s*[:：]?\s*$")
+# The normalizer removes format controls: recognize both spaced and joined
+# stock-company markers rather than treating a joined marker as fund text.
+FUND_MIXED_SCOPE = re.compile(r"صندوق|سهام\s*شرکت|(?<!\w)و?سهام(?!\w)")
+FUND_EXPIRY_MARKER = re.compile(r"سر\s*رسید")
 
 
 def normalize_line(line):
@@ -195,24 +210,85 @@ def fund_expiry_matches(label, series):
             and set(pairs) == set(expected))
 
 
-def fund_hours_heading(heading, symbol, series):
-    """Keep the narrow explicit fund-symbol path; reject mixed or limited scopes."""
-    prefix = (r"^سایر مشخصات (?:نمادهای )?قراردادهای اختیار معامله "
-              r"(?:خرید و فروش )?(?:واحدهای (?:سرمایه گذاری )?)?صندوق\s+")
-    intro = re.match(prefix, heading)
+def fund_name_field(body, symbol, require_ticker=True):
+    """Parse a bounded name and an optional, non-overridable ticker."""
+    if FUND_MIXED_SCOPE.search(body) or "\ufffd" in body:
+        return None
+    # A parenthetical field in this narrow template is an explicit ticker,
+    # not an ignorable word. Accept exactly one consistently oriented pair.
+    match = re.fullmatch(r"([^()]+?)(?:\s*(?:\(\s*([^()]+?)\s*\)|"
+                         r"\)\s*([^()]+?)\s*\())?", body)
+    if not match:
+        return None
+    name = match[1].strip()
+    declared = match[2] if match[2] is not None else match[3]
+    words = name.split()
+    if (not 1 <= len(words) <= 16 or len(name) > 192
+            or any(not evidence.SYMBOL.fullmatch(word) for word in words)):
+        return None
+    if declared is not None:
+        return (name, True) if declared.strip() == symbol else None
+    if require_ticker and symbol not in words:
+        return None
+    return name, False
+
+
+def fund_scope_body(body, symbol, series, allow_empty=False):
+    """Return exact name and explicit-ticker presence, or reject the scope."""
+    if not body:
+        return ("", False) if allow_empty else None
+    if FUND_MIXED_SCOPE.search(body) or "\ufffd" in body:
+        return None
+    if FUND_EXPIRY_MARKER.search(body):
+        limited = re.fullmatch(r"(.+?)\s+در سر\s*رسید(?:\s*های)?\s+(.+)", body)
+        if not limited or not fund_expiry_matches(limited[2], series):
+            return None
+        body = limited[1]
+    return fund_name_field(body, symbol)
+
+
+def fund_launch_scope(first, symbol, series):
+    """Read the whole bounded launch title, never just a matching prefix."""
+    starts = [i for i, line in enumerate(first)
+              if line.startswith("اطلاعیه آغاز دوره معاملاتی")]
+    if len(starts) != 1 or starts[0] >= 8:
+        return None
+    title = []
+    for line in first[starts[0]:]:
+        if title and (line.endswith((SYMBOL_LABEL, PERIOD_LABEL, "نام صندوق",
+                                     "نام صندوق سرمایه گذاری"))
+                      or line.startswith(("به اطلاع", "به آگاهی"))):
+            break
+        if len(title) == 3:
+            return None
+        title.append(line)
+    joined = " ".join(title)
+    intro = FUND_LAUNCH_PREFIX.match(joined)
+    if not intro or len(joined) > 1024:
+        return None
+    return fund_scope_body(joined[intro.end():], symbol, series, allow_empty=True)
+
+
+def fund_hours_heading(heading, symbol, series, first, fund_names):
+    """Bind the title, table identity and expiry; never override a contradiction."""
+    intro = FUND_TABLE_PREFIX.match(heading)
     if not intro:
         return False
-    if (len(re.findall(r"(?<!\w)صندوق(?!\w)", heading)) != 1
-            or re.search(r"(?<!\w)سهام(?!\w)", heading)):
+    name = FUND_TABLE_SUFFIX.sub("", heading[intro.end():])
+    table = fund_scope_body(name, symbol, series)
+    launch = fund_launch_scope(first, symbol, series)
+    if table is None or launch is None:
         return False
-    name = re.sub(r"\s*به شرح جدول (?:زیر|ذیل)\s+(?:می ?باشد|است)\s*[:：]?\s*$",
-                  "", heading[intro.end():])
-    if "سررسید" in name:
-        limited = re.fullmatch(r"(.+?)\s+در سررسید(?:\s*های)?\s+(.+)", name)
-        if not limited or not fund_expiry_matches(limited[2], series):
+    # When a name row is actually present it cannot contradict either title.
+    # The label is optional; no missing issuer name is invented.
+    for raw in fund_names:
+        name_row = fund_name_field(raw.removeprefix("صندوق "), symbol, require_ticker=False)
+        if name_row is None or name_row[0] != table[0]:
             return False
-        name = limited[1]
-    return bool(re.search(r"(?<!\w)" + re.escape(symbol) + r"(?!\w)", name))
+    # If both locations name the fund, exact normalized names must agree.
+    # A generic launch title is supported only with a bare exact symbol or an
+    # explicitly matching ticker in the dedicated table heading.
+    return table[0] == launch[0] if launch[0] else table[0] == symbol or table[1]
 
 
 def extract_clues(text, count):
@@ -246,27 +322,47 @@ def extract_clues(text, count):
             result["classification"] = "LOSSY_TEXT_REQUIRES_REVIEW"
         return result
     issuer_bindings = []
+    fund_names = []
     for page_number, lines in enumerate(pages, start=1):
-        symbols, periods, issuer_rows = set(), set(), []
+        symbols, periods, issuer_rows = [], [], []
+        malformed = False
         for line_number, line in enumerate(lines):
+            if scope == ["fund"] and "نام صندوق" in line:
+                match = FUND_NAME_ROW.fullmatch(line)
+                if match:
+                    fund_names.append(match[1].strip())
+                else:
+                    result["reasons"].append("MALFORMED_FUND_NAME_ROW")
             if line.endswith("نام شرکت"):
                 match = ISSUER_ROW.fullmatch(line)
                 name = match[1].strip() if match else None
                 issuer_rows.append(name if name and PERSIAN_NAME.fullmatch(name) else None)
+            # Recognize the label even if the value is malformed or too long.
+            # A bad/duplicate row must not disappear behind a valid row.
+            if SYMBOL_LABEL in line:
+                match = SYMBOL_ROW.fullmatch(line)
+                if not match:
+                    malformed = True
+                else:
+                    try:
+                        symbol = evidence.normalized_identifier(match[1].strip(), evidence.SYMBOL, "INVALID_SYMBOL")
+                    except evidence.ReviewError:
+                        malformed = True
+                    else:
+                        symbols.append(symbol)
+            # The known launch title itself contains the period-label words;
+            # elsewhere an unparseable occurrence may be a damaged row or
+            # prose, neither of which establishes complete series coverage.
+            launch_title_line = (page_number == 1 and line.count(PERIOD_LABEL) == 1
+                                 and line.startswith("اطلاعیه آغاز دوره معاملاتی"))
+            if PERIOD_LABEL in line and not launch_title_line:
+                match = PERIOD_ROW.fullmatch(line)
+                if match and all(jalali_shape(d) for d in match.groups()) and match[1] <= match[2]:
+                    periods.append(match.groups())
+                else:
+                    malformed = True
             if len(line) > 1024:
                 continue
-            match = SYMBOL_ROW.fullmatch(line)
-            if match:
-                symbol = match[1].strip()
-                try:
-                    symbol = evidence.normalized_identifier(symbol, evidence.SYMBOL, "INVALID_SYMBOL")
-                except evidence.ReviewError:
-                    pass
-                else:
-                    symbols.add(symbol)
-            match = PERIOD_ROW.fullmatch(line)
-            if (match and all(jalali_shape(d) for d in match.groups()) and match[1] <= match[2]):
-                periods.add(match.groups())
             if ROWS.search(line):
                 ranges = single_range(line)
                 clean = bool(ranges)
@@ -277,15 +373,17 @@ def extract_clues(text, count):
                                              "lossy_row": "\ufffd" in line,
                                              "weekdays_hint": "SATURDAY_TO_WEDNESDAY" if WEEKDAYS.search(line) else None,
                                              "holiday_exception_text": bool(re.search(r"به جز تعطیلات رسمی", line))})
-        if len(symbols) == 1 and len(periods) == 1:
-            start, end = next(iter(periods))
+        if malformed:
+            result["reasons"].append("MALFORMED_SERIES_ROW")
+        if not malformed and len(symbols) == 1 and len(periods) == 1:
+            start, end = periods[0]
             result["series_candidates"].append({"page": page_number,
-                                                 "underlying_symbol": next(iter(symbols)),
+                                                 "underlying_symbol": symbols[0],
                                                  "start_jalali": start, "expiry_jalali": end})
             if (scope == ["stock"] and len(issuer_rows) == 1 and issuer_rows[0]
-                    and stock_title_pair(first, issuer_rows[0], next(iter(symbols)), end)):
+                    and stock_title_pair(first, issuer_rows[0], symbols[0], end)):
                 issuer_bindings.append(issuer_rows[0])
-        elif symbols or periods:
+        elif malformed or symbols or periods:
             result["reasons"].append("UNPAIRED_OR_AMBIGUOUS_SERIES_ROW")
     if len(result["hours_rows"]) > 16 or len(result["series_candidates"]) > MAX_PAGES:
         raise evidence.ReviewError("CLUE_LIMIT")
@@ -297,10 +395,13 @@ def extract_clues(text, count):
         context = " ".join(context_lines)
         eligible = (len(symbols) == 1 and series and hours_row["page"] >= max(s["page"] for s in series)
             and len(context) <= 4096 and "\ufffd" not in context and not hours_row["lossy_row"]
-            and not hours_row["ambiguous"])
+            and not hours_row["ambiguous"]
+            and "UNPAIRED_OR_AMBIGUOUS_SERIES_ROW" not in result["reasons"]
+            and "MALFORMED_FUND_NAME_ROW" not in result["reasons"])
         basis = None
         heading = table_heading(context_lines) if eligible else None
-        if heading and scope == ["fund"] and fund_hours_heading(heading, next(iter(symbols)), series):
+        if heading and scope == ["fund"] and fund_hours_heading(heading, next(iter(symbols)), series, first,
+                                                                fund_names):
             basis = "SYMBOL_IN_HEADING"
         elif heading and scope == ["stock"] and len(series) == 1 and len(issuer_bindings) == 1:
             basis = stock_hours_heading(heading, issuer_bindings[0], series[0]["underlying_symbol"],
