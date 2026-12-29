@@ -37,11 +37,18 @@ CHANGE = re.compile(r"اصلاحیه|ابطال|لغو (?:اطلاعیه|معا�
                     r"توقف معاملات|بازگشایی|تعلیق")
 ROWS = re.compile(r"روز و ساعات معاملاتی")
 CLOCK = notices.CLOCK
-RANGE = re.compile(CLOCK + r"\s*(?:الی|تا|الى)\s*\(?\s*" + CLOCK)
+# Poppler can emit either orientation of paired parentheses for RTL rows.
+RANGE = re.compile(CLOCK + r"\s*(?:الی|تا|الى)\s*([()])?\s*" + CLOCK)
 WEEKDAYS = re.compile(r"شنبه\s+تا\s+چهارشنبه")
 SYMBOL_ROW = re.compile(r"^(.{1,64})\s+نماد معاملاتی دارایی پایه\s*$")
 PERIOD_ROW = re.compile(r"^" + DATE_PATTERN + r"\s*(?:لغایت|تا)\s*" + DATE_PATTERN
                         + r"\s+دوره معاملاتی\s*$")
+ISSUER_ROW = re.compile(r"^(.{1,96})\s+نام شرکت\s*$")
+PERSIAN_NAME = re.compile(r"[\u0621-\u063a\u0641-\u064a\u067e\u0686\u0698"
+                          r"\u06a9\u06af\u06cc]+(?: [\u0621-\u063a\u0641-\u064a"
+                          r"\u067e\u0686\u0698\u06a9\u06af\u06cc]+){1,11}")
+JALALI_MONTHS = ("فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
+                 "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند")
 
 
 def normalize_line(line):
@@ -93,6 +100,65 @@ def page_rows(text, count):
             for p in pages]
 
 
+def single_range(line):
+    """Keep the original single-clock-range limit, including balanced RTL pairs."""
+    ranges = []
+    for match in RANGE.finditer(line):
+        h1, m1, opening, h2, m2 = match.groups()
+        if opening:
+            closing = ")" if opening == "(" else "("
+            # Only the observed layout, in which the holiday clause is enclosed;
+            # do not drop arbitrary punctuation between numeric times.
+            if not re.fullmatch(r"\s*به جز تعطیلات رسمی\s*" + re.escape(closing)
+                                + r"\s*روز و ساعات معاملاتی\s*", line[match.end():]):
+                continue
+        elif "(" in line[match.end():] or ")" in line[match.end():]:
+            # Also allow the holiday exception to be enclosed entirely after
+            # the end clock, in either observed text orientation.
+            if not re.fullmatch(r"\s*(?:\(\s*به جز تعطیلات رسمی\s*\)|"
+                                r"\)\s*به جز تعطیلات رسمی\s*\()"
+                                r"\s*روز و ساعات معاملاتی\s*", line[match.end():]):
+                continue
+        start, end = f"{int(h1):02d}:{m1}", f"{int(h2):02d}:{m2}"
+        if start < end:
+            ranges.append(start + "-" + end)
+    clock_like = re.findall(r"(?<!\d)\d+:\d+(?!\d)", line)
+    if ("\ufffd" in line or len(ranges) != 1 or len(re.findall(CLOCK, line)) != 2
+            or len(clock_like) != 2
+            or re.search(r"\d{1,2}:\d{2}:\d{2}", line)):
+        return []
+    return ranges
+
+
+def expiry_label(expiry):
+    year, month, _ = expiry.split("/")
+    return JALALI_MONTHS[int(month)-1] + r"\s+ماه\s+سال\s+" + year + r"(?!\d)"
+
+
+def stock_title_pair(first, issuer, symbol, expiry):
+    """Bind the exact company name and symbol only in the launch title."""
+    company = re.escape(issuer)
+    ticker = re.escape(symbol)
+    pair = r"(?:\(\s*" + ticker + r"\s*\)|\)\s*" + ticker + r"\s*\()"
+    pattern = re.compile(r"^اطلاعیه آغاز دوره معاملاتی قراردادهای اختیار معامله "
+                         r"خرید و فروش سهام شرکت\s+" + company + r"\s*" + pair
+                         + r"\s+در سررسید\s+" + expiry_label(expiry) + r"\s*$")
+    starts = [i for i in range(min(len(first), 8))
+              if first[i].startswith("اطلاعیه آغاز دوره معاملاتی")]
+    return len(starts) == 1 and any(pattern.fullmatch(" ".join(first[starts[0]:starts[0]+n]))
+                                    for n in range(1, 4))
+
+
+def stock_hours_heading(lines, issuer, expiry):
+    """Do not match a company name in arbitrary nearby body text or another heading."""
+    pattern = re.compile(r"^سایر مشخصات نمادهای قراردادهای اختیار معامله "
+                         r"خرید و فروش سهام شرکت\s+" + re.escape(issuer)
+                         + r"\s+در سررسید\s+" + expiry_label(expiry)
+                         + r"\s*به شرح جدول (?:زیر|ذیل)\s+(?:می ?باشد|است)\s*[:：]?\s*$")
+    headings = [line for line in lines if line.startswith("سایر مشخصات")]
+    return len(headings) == 1 and bool(pattern.fullmatch(headings[0])) and "\ufffd" not in headings[0]
+
+
 def extract_clues(text, count):
     pages = page_rows(text, count)
     first = pages[0]
@@ -109,7 +175,10 @@ def extract_clues(text, count):
               "header_page": 1 if notice_id or published_on else None,
               "category_hints": scope, "launch_candidate": launch,
               "change_candidate": change, "series_candidates": [], "hours_rows": [],
-              "classification": "UNRECOGNIZED_OR_NOT_RELEVANT", "reasons": []}
+              "classification": "UNRECOGNIZED_OR_NOT_RELEVANT", "reasons": [],
+              "lossy_text_pages": [{"page": i, "replacement_count": n}
+                                   for i, lines in enumerate(pages, 1)
+                                   if (n := sum(line.count("\ufffd") for line in lines))]}
     lossy = "\ufffd" in text
     if lossy:
         result["reasons"].append("LOSSY_TEXT_REVIEW_REQUIRED")
@@ -120,9 +189,14 @@ def extract_clues(text, count):
         if lossy:
             result["classification"] = "LOSSY_TEXT_REQUIRES_REVIEW"
         return result
+    issuer_bindings = []
     for page_number, lines in enumerate(pages, start=1):
-        symbols, periods = set(), set()
+        symbols, periods, issuer_rows = set(), set(), []
         for line_number, line in enumerate(lines):
+            if line.endswith("نام شرکت"):
+                match = ISSUER_ROW.fullmatch(line)
+                name = match[1].strip() if match else None
+                issuer_rows.append(name if name and PERSIAN_NAME.fullmatch(name) else None)
             if len(line) > 1024:
                 continue
             match = SYMBOL_ROW.fullmatch(line)
@@ -138,19 +212,13 @@ def extract_clues(text, count):
             if (match and all(jalali_shape(d) for d in match.groups()) and match[1] <= match[2]):
                 periods.add(match.groups())
             if ROWS.search(line):
-                ranges = []
-                for h1, m1, h2, m2 in RANGE.findall(line):
-                    start, end = f"{int(h1):02d}:{m1}", f"{int(h2):02d}:{m2}"
-                    if start < end:
-                        ranges.append(start + "-" + end)
-                # Additional numeric times mean the single range is ambiguous.
-                clocks = re.findall(CLOCK, line)
-                seconds = bool(re.search(r"\d{1,2}:\d{2}:\d{2}", line))
-                clean = len(ranges) == 1 and len(clocks) == 2 and not seconds
+                ranges = single_range(line)
+                clean = bool(ranges)
                 result["hours_rows"].append({"page": page_number, "phase_hint": "trading_hours",
-                                             "_context": " ".join(lines[max(0, line_number-8):line_number])[:4096],
-                                             "ranges": ranges[:8] if clean else [],
+                                             "_context_lines": lines[max(0, line_number-8):line_number],
+                                             "ranges": ranges,
                                              "ambiguous": not clean,
+                                             "lossy_row": "\ufffd" in line,
                                              "weekdays_hint": "SATURDAY_TO_WEDNESDAY" if WEEKDAYS.search(line) else None,
                                              "holiday_exception_text": bool(re.search(r"به جز تعطیلات رسمی", line))})
         if len(symbols) == 1 and len(periods) == 1:
@@ -158,6 +226,9 @@ def extract_clues(text, count):
             result["series_candidates"].append({"page": page_number,
                                                  "underlying_symbol": next(iter(symbols)),
                                                  "start_jalali": start, "expiry_jalali": end})
+            if (scope == ["stock"] and len(issuer_rows) == 1 and issuer_rows[0]
+                    and stock_title_pair(first, issuer_rows[0], next(iter(symbols)), end)):
+                issuer_bindings.append(issuer_rows[0])
         elif symbols or periods:
             result["reasons"].append("UNPAIRED_OR_AMBIGUOUS_SERIES_ROW")
     if len(result["hours_rows"]) > 16 or len(result["series_candidates"]) > MAX_PAGES:
@@ -166,13 +237,25 @@ def extract_clues(text, count):
     hours = result["hours_rows"]
     symbols = {s["underlying_symbol"] for s in series}
     for hours_row in hours:
-        context = hours_row.pop("_context")
+        context_lines = hours_row.pop("_context_lines")
+        context = " ".join(context_lines)[:4096]
         category_match = ((scope == ["fund"] and "صندوق" in context)
                           or (scope == ["stock"] and "سهام" in context))
-        hours_row["scope_heading_match"] = bool(
-            len(symbols) == 1 and series and hours_row["page"] >= max(s["page"] for s in series)
+        eligible = (len(symbols) == 1 and series and hours_row["page"] >= max(s["page"] for s in series)
             and "قراردادهای اختیار معامله" in context and category_match
-            and re.search(r"(?<!\w)" + re.escape(next(iter(symbols))) + r"(?!\w)", context))
+            and "\ufffd" not in context and not hours_row["lossy_row"])
+        basis = None
+        headings = [line for line in context_lines if line.startswith("سایر مشخصات")]
+        direct_heading = headings[0] if len(headings) == 1 else ""
+        if (eligible and "قراردادهای اختیار معامله" in direct_heading
+                and ("صندوق" if scope == ["fund"] else "سهام") in direct_heading
+                and re.search(r"(?<!\w)" + re.escape(next(iter(symbols))) + r"(?!\w)", direct_heading)):
+            basis = "SYMBOL_IN_HEADING"
+        elif (eligible and scope == ["stock"] and len(series) == 1 and len(issuer_bindings) == 1
+              and stock_hours_heading(context_lines, issuer_bindings[0], series[0]["expiry_jalali"])):
+            basis = "EXACT_ISSUER_TITLE_AND_TABLE"
+        hours_row["scope_heading_match"] = bool(basis)
+        hours_row["scope_heading_basis"] = basis
     if change:
         result["classification"] = "CHANGE_CANDIDATE_REQUIRES_REVIEW"
     elif (launch and notice_id and published_on and len(scope) == 1 and series
