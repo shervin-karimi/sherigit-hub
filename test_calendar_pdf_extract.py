@@ -193,6 +193,90 @@ class ExtractionTests(unittest.TestCase):
         self.assertFalse(result["hours_rows"][0]["scope_heading_match"])
         self.assertNotEqual(result["classification"], "REGULAR_RULE_CANDIDATE")
 
+    def test_explicit_stock_symbol_cannot_override_wrong_expiry(self):
+        explicit = STOCK_SCOPE.replace("آزمایشی نمونه", "آزمایشی نمونه نمادک")
+        for expiry in ("اسفند ماه سال 1405", "بهمن ماه سال 1406"):
+            self.assert_no_stock_heading_match(STOCK_TEXT.replace(
+                STOCK_SCOPE, explicit.replace("بهمن ماه سال 1405", expiry)))
+
+    def test_explicit_stock_symbol_cannot_override_wrong_issuer(self):
+        explicit = STOCK_SCOPE.replace("آزمایشی نمونه", "آزمایشی نمونه نمادک")
+        for heading in (explicit.replace("آزمایشی نمونه", "دیگر نمونه"),
+                        explicit.replace("آزمایشی نمونه", "آزمایشی نمونه دیگر"),
+                        explicit):
+            text = STOCK_TEXT.replace(STOCK_SCOPE, heading)
+            if heading == explicit:
+                # The heading itself agrees with the title but not the table.
+                text = text.replace("آزمایشی نمونه نام شرکت", "دیگر نمونه نام شرکت")
+            self.assert_no_stock_heading_match(text)
+
+    def test_parentheses_and_other_prefix_must_match_entire_hours_row(self):
+        for value in (")9:00 الی 12:30 به جز تعطیلات رسمی",
+                      "(9:00 الی 12:30 به جز تعطیلات رسمی",
+                      ")9:00 الی 12:30 (به جز تعطیلات رسمی)",
+                      ")9:00 الی )12:30 به جز تعطیلات رسمی(",
+                      "توقف 9:00 الی 12:30 به جز تعطیلات رسمی",
+                      "9:00 الی 12:30 به جز تعطیلات رسمی روز و ساعات معاملاتی سایر بازارها"):
+            with self.subTest(value=value):
+                line = "شنبه تا چهارشنبه " + value
+                if "روز و ساعات معاملاتی" not in line:
+                    line += " روز و ساعات معاملاتی"
+                result = app.extract_clues(STOCK_TEXT.replace(STOCK_HOURS, line + "\n"), 2)
+                row = result["hours_rows"][0]
+                self.assertEqual(row["ranges"], [])
+                self.assertTrue(row["ambiguous"])
+                self.assertFalse(row["scope_heading_match"])
+                self.assertNotEqual(result["classification"], "REGULAR_RULE_CANDIDATE")
+
+    def test_mixed_fund_and_stock_heading_cannot_bind(self):
+        for heading in (SCOPE.rstrip() + " و سهام شرکت دیگر نمونه\n",
+                        SCOPE.rstrip() + " و صندوق دیگری\n"):
+            result = app.extract_clues(TEXT.replace(SCOPE, heading), 3)
+            self.assertFalse(result["hours_rows"][0]["scope_heading_match"])
+            self.assertNotEqual(result["classification"], "REGULAR_RULE_CANDIDATE")
+
+    def test_explicit_fund_expiry_must_cover_all_listed_series(self):
+        for suffix in ("در سررسید بهمن ماه سال 1405",
+                       "در سررسیدهای بهمن و اسفند ماه سال 1406",
+                       "در سررسیدهای بهمن و دی ماه سال 1405",
+                       "در سررسیدهای بهمن و بهمن ماه سال 1405",
+                       "در سررسید نامشخص"):
+            result = app.extract_clues(TEXT.replace(SCOPE, SCOPE.rstrip() + " " + suffix + "\n"), 3)
+            self.assertFalse(result["hours_rows"][0]["scope_heading_match"])
+            self.assertNotEqual(result["classification"], "REGULAR_RULE_CANDIDATE")
+
+    def test_explicit_fund_expiry_can_match_grouped_series(self):
+        for expiry in ("بهمن و اسفند ماه سال 1405",
+                       "بهمن ماه سال 1405 و اسفند ماه سال 1405"):
+            heading = SCOPE.rstrip() + " در سررسیدهای " + expiry + " به شرح جدول زیر میباشد:\n"
+            result = app.extract_clues(TEXT.replace(SCOPE, heading), 3)
+            self.assertEqual(result["classification"], "REGULAR_RULE_CANDIDATE")
+
+    def test_unrelated_section_cannot_inherit_preceding_heading(self):
+        for other in ("جدول زمان معامله برای قراردادهای دیگر\n",
+                      "اطلاعات بازار سهام دیگر\n",
+                      "سایر اطلاعات قراردادهای دیگر\n",
+                      "جدول بازار دیگر\n1675 سهم اندازه قرارداد\nاروپایی سبک اعمال\n"):
+            with self.subTest(other=other):
+                self.assert_no_stock_heading_match(STOCK_TEXT.replace(STOCK_SCOPE, STOCK_SCOPE + other))
+                result = app.extract_clues(TEXT.replace(SCOPE, SCOPE + other), 3)
+                self.assertFalse(result["hours_rows"][0]["scope_heading_match"])
+                self.assertNotEqual(result["classification"], "REGULAR_RULE_CANDIDATE")
+
+    def test_explicit_stock_symbol_with_full_consistent_scope_still_binds(self):
+        for ticker in ("نمادک", "(نمادک)", ")نمادک("):
+            heading = STOCK_SCOPE.replace("آزمایشی نمونه", "آزمایشی نمونه " + ticker)
+            result = app.extract_clues(STOCK_TEXT.replace(STOCK_SCOPE, heading), 2)
+            self.assertEqual(result["classification"], "REGULAR_RULE_CANDIDATE")
+            self.assertEqual(result["hours_rows"][0]["scope_heading_basis"], "SYMBOL_IN_HEADING")
+
+    def test_known_table_details_preserve_adjacency(self):
+        details = "1675 سهم اندازه قرارداد\nاروپایی سبک اعمال\n"
+        result = app.extract_clues(STOCK_TEXT.replace(STOCK_SCOPE, STOCK_SCOPE + details), 2)
+        self.assertEqual(result["classification"], "REGULAR_RULE_CANDIDATE")
+        result = app.extract_clues(TEXT.replace(SCOPE, SCOPE + details), 3)
+        self.assertEqual(result["classification"], "REGULAR_RULE_CANDIDATE")
+
     def test_change_never_regular(self):
         x = app.extract_clues(TEXT.replace("اطلاعیه آغاز", "اصلاحیه تغییر ساعت آغاز"), 3)
         self.assertEqual(x["classification"], "CHANGE_CANDIDATE_REQUIRES_REVIEW")

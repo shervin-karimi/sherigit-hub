@@ -37,8 +37,13 @@ CHANGE = re.compile(r"اصلاحیه|ابطال|لغو (?:اطلاعیه|معا�
                     r"توقف معاملات|بازگشایی|تعلیق")
 ROWS = re.compile(r"روز و ساعات معاملاتی")
 CLOCK = notices.CLOCK
-# Poppler can emit either orientation of paired parentheses for RTL rows.
-RANGE = re.compile(CLOCK + r"\s*(?:الی|تا|الى)\s*([()])?\s*" + CLOCK)
+# Match the entire normalized hours row. Poppler can emit either orientation of
+# paired parentheses around the holiday clause (sometimes including the end
+# clock); no other parenthesis or body/section text is accepted.
+RANGE = re.compile(r"(?:شنبه\s+تا\s+چهارشنبه\s+)?"
+                   + CLOCK + r"\s*(?:الی|تا|الى)\s*([()])?\s*"
+                   + CLOCK + r"\s*([()])?\s*(به جز تعطیلات رسمی)?\s*([()])?"
+                   r"\s*روز و ساعات معاملاتی")
 WEEKDAYS = re.compile(r"شنبه\s+تا\s+چهارشنبه")
 SYMBOL_ROW = re.compile(r"^(.{1,64})\s+نماد معاملاتی دارایی پایه\s*$")
 PERIOD_ROW = re.compile(r"^" + DATE_PATTERN + r"\s*(?:لغایت|تا)\s*" + DATE_PATTERN
@@ -49,6 +54,14 @@ PERSIAN_NAME = re.compile(r"[\u0621-\u063a\u0641-\u064a\u067e\u0686\u0698"
                           r"\u067e\u0686\u0698\u06a9\u06af\u06cc]+){1,11}")
 JALALI_MONTHS = ("فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
                  "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند")
+# Only recognizable detail rows of this table may separate its heading from
+# the hours row. Unknown rows/sections require manual review, not proximity
+# based attribution. This intentionally does not interpret their values.
+TABLE_DETAIL = re.compile(
+    r"(?:[0-9]{1,12}(?:[٬,][0-9]{3})*(?:\s+(?:سهم|واحد))?\s+"
+    r"(?:اندازه قرارداد|اندازه هر قرارداد)|"
+    r"(?:اروپایی|آمریکایی)\s+(?:سبک اعمال|نوع اعمال)|"
+    r"(?:خرید|فروش|خرید و فروش)\s+نوع اختیار معامله)")
 
 
 def normalize_line(line):
@@ -101,33 +114,18 @@ def page_rows(text, count):
 
 
 def single_range(line):
-    """Keep the original single-clock-range limit, including balanced RTL pairs."""
-    ranges = []
-    for match in RANGE.finditer(line):
-        h1, m1, opening, h2, m2 = match.groups()
-        if opening:
-            closing = ")" if opening == "(" else "("
-            # Only the observed layout, in which the holiday clause is enclosed;
-            # do not drop arbitrary punctuation between numeric times.
-            if not re.fullmatch(r"\s*به جز تعطیلات رسمی\s*" + re.escape(closing)
-                                + r"\s*روز و ساعات معاملاتی\s*", line[match.end():]):
-                continue
-        elif "(" in line[match.end():] or ")" in line[match.end():]:
-            # Also allow the holiday exception to be enclosed entirely after
-            # the end clock, in either observed text orientation.
-            if not re.fullmatch(r"\s*(?:\(\s*به جز تعطیلات رسمی\s*\)|"
-                                r"\)\s*به جز تعطیلات رسمی\s*\()"
-                                r"\s*روز و ساعات معاملاتی\s*", line[match.end():]):
-                continue
-        start, end = f"{int(h1):02d}:{m1}", f"{int(h2):02d}:{m2}"
-        if start < end:
-            ranges.append(start + "-" + end)
-    clock_like = re.findall(r"(?<!\d)\d+:\d+(?!\d)", line)
-    if ("\ufffd" in line or len(ranges) != 1 or len(re.findall(CLOCK, line)) != 2
-            or len(clock_like) != 2
-            or re.search(r"\d{1,2}:\d{2}:\d{2}", line)):
+    """Only one exact row grammar, with no unmatched or extra parentheses."""
+    match = RANGE.fullmatch(line)
+    if not match or "\ufffd" in line:
         return []
-    return ranges
+    h1, m1, before_end, h2, m2, before_holiday, holiday, after_holiday = match.groups()
+    if before_end or before_holiday or after_holiday:
+        opening = before_end or before_holiday
+        if (not holiday or not opening or (before_end and before_holiday)
+                or after_holiday != (")" if opening == "(" else "(")):
+            return []
+    start, end = f"{int(h1):02d}:{m1}", f"{int(h2):02d}:{m2}"
+    return [start + "-" + end] if start < end else []
 
 
 def expiry_label(expiry):
@@ -149,14 +147,72 @@ def stock_title_pair(first, issuer, symbol, expiry):
                                     for n in range(1, 4))
 
 
-def stock_hours_heading(lines, issuer, expiry):
-    """Do not match a company name in arbitrary nearby body text or another heading."""
+def table_heading(lines):
+    """Bind the immediately preceding known table, never an intervening section."""
+    indices = [i for i, line in enumerate(lines) if line.startswith("سایر مشخصات")]
+    if len(indices) != 1:
+        return None
+    index = indices[0]
+    heading = lines[index]
+    if (len(heading) > 1024 or "\ufffd" in heading
+            or any(len(line) > 256 or not TABLE_DETAIL.fullmatch(line)
+                   for line in lines[index+1:])):
+        return None
+    return heading
+
+
+def stock_hours_heading(heading, issuer, symbol, expiry):
+    """An explicit symbol must not bypass exact issuer and expiry binding."""
+    ticker = re.escape(symbol)
+    symbol_field = r"(?:\s+(?P<symbol>" + ticker + r"|\(\s*" + ticker + r"\s*\)|\)\s*" + ticker + r"\s*\())?"
     pattern = re.compile(r"^سایر مشخصات نمادهای قراردادهای اختیار معامله "
                          r"خرید و فروش سهام شرکت\s+" + re.escape(issuer)
-                         + r"\s+در سررسید\s+" + expiry_label(expiry)
+                         + symbol_field + r"\s+در سررسید\s+" + expiry_label(expiry)
                          + r"\s*به شرح جدول (?:زیر|ذیل)\s+(?:می ?باشد|است)\s*[:：]?\s*$")
-    headings = [line for line in lines if line.startswith("سایر مشخصات")]
-    return len(headings) == 1 and bool(pattern.fullmatch(headings[0])) and "\ufffd" not in headings[0]
+    match = pattern.fullmatch(heading)
+    if match:
+        return "SYMBOL_IN_HEADING" if match["symbol"] else "EXACT_ISSUER_TITLE_AND_TABLE"
+    return None
+
+
+def fund_expiry_matches(label, series):
+    """If the title limits expiry months, require exact month/year coverage."""
+    months = "(?:" + "|".join(JALALI_MONTHS) + ")"
+    grouped = re.fullmatch(r"(" + months + r"(?:\s+ماه)?(?:\s+و\s+" + months
+                           + r"(?:\s+ماه)?)*)\s+ماه\s+سال\s+(14[0-9]{2})", label)
+    if grouped:
+        pairs = [(grouped[2], str(JALALI_MONTHS.index(month) + 1).zfill(2))
+                 for month in re.findall(months, grouped[1])]
+    else:
+        pairs = []
+        for part in label.split(" و "):
+            match = re.fullmatch(r"(" + months + r")\s+ماه\s+سال\s+(14[0-9]{2})", part)
+            if not match:
+                return False
+            pairs.append((match[2], str(JALALI_MONTHS.index(match[1]) + 1).zfill(2)))
+    expected = [tuple(row["expiry_jalali"].split("/")[:2]) for row in series]
+    return (len(set(pairs)) == len(pairs) == len(expected)
+            and set(pairs) == set(expected))
+
+
+def fund_hours_heading(heading, symbol, series):
+    """Keep the narrow explicit fund-symbol path; reject mixed or limited scopes."""
+    prefix = (r"^سایر مشخصات (?:نمادهای )?قراردادهای اختیار معامله "
+              r"(?:خرید و فروش )?(?:واحدهای (?:سرمایه گذاری )?)?صندوق\s+")
+    intro = re.match(prefix, heading)
+    if not intro:
+        return False
+    if (len(re.findall(r"(?<!\w)صندوق(?!\w)", heading)) != 1
+            or re.search(r"(?<!\w)سهام(?!\w)", heading)):
+        return False
+    name = re.sub(r"\s*به شرح جدول (?:زیر|ذیل)\s+(?:می ?باشد|است)\s*[:：]?\s*$",
+                  "", heading[intro.end():])
+    if "سررسید" in name:
+        limited = re.fullmatch(r"(.+?)\s+در سررسید(?:\s*های)?\s+(.+)", name)
+        if not limited or not fund_expiry_matches(limited[2], series):
+            return False
+        name = limited[1]
+    return bool(re.search(r"(?<!\w)" + re.escape(symbol) + r"(?!\w)", name))
 
 
 def extract_clues(text, count):
@@ -238,22 +294,17 @@ def extract_clues(text, count):
     symbols = {s["underlying_symbol"] for s in series}
     for hours_row in hours:
         context_lines = hours_row.pop("_context_lines")
-        context = " ".join(context_lines)[:4096]
-        category_match = ((scope == ["fund"] and "صندوق" in context)
-                          or (scope == ["stock"] and "سهام" in context))
+        context = " ".join(context_lines)
         eligible = (len(symbols) == 1 and series and hours_row["page"] >= max(s["page"] for s in series)
-            and "قراردادهای اختیار معامله" in context and category_match
-            and "\ufffd" not in context and not hours_row["lossy_row"])
+            and len(context) <= 4096 and "\ufffd" not in context and not hours_row["lossy_row"]
+            and not hours_row["ambiguous"])
         basis = None
-        headings = [line for line in context_lines if line.startswith("سایر مشخصات")]
-        direct_heading = headings[0] if len(headings) == 1 else ""
-        if (eligible and "قراردادهای اختیار معامله" in direct_heading
-                and ("صندوق" if scope == ["fund"] else "سهام") in direct_heading
-                and re.search(r"(?<!\w)" + re.escape(next(iter(symbols))) + r"(?!\w)", direct_heading)):
+        heading = table_heading(context_lines) if eligible else None
+        if heading and scope == ["fund"] and fund_hours_heading(heading, next(iter(symbols)), series):
             basis = "SYMBOL_IN_HEADING"
-        elif (eligible and scope == ["stock"] and len(series) == 1 and len(issuer_bindings) == 1
-              and stock_hours_heading(context_lines, issuer_bindings[0], series[0]["expiry_jalali"])):
-            basis = "EXACT_ISSUER_TITLE_AND_TABLE"
+        elif heading and scope == ["stock"] and len(series) == 1 and len(issuer_bindings) == 1:
+            basis = stock_hours_heading(heading, issuer_bindings[0], series[0]["underlying_symbol"],
+                                        series[0]["expiry_jalali"])
         hours_row["scope_heading_match"] = bool(basis)
         hours_row["scope_heading_basis"] = basis
     if change:
