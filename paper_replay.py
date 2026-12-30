@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 from candidate_rules import evaluate_candidate
 from greeks_evidence_registry import current_assessment
 from paper_monitor import PaperMonitor
+from paper_replay_costs import from_replay_ledger, parse_scenario
 from paper_quotes import MAX_SQLITE_INT, TEHRAN, Quote, positive_int, timestamp
 from paper_trading import PaperTrading
 
@@ -64,7 +65,10 @@ def evidence_coverage():
     }
 
 
-def replay(events, *, equity, catalog, sessions, policy, input_class="operator_supplied"):
+def replay(events, *, equity, catalog, sessions, policy, input_class="operator_supplied",
+           cost_scenario=None):
+    if cost_scenario is not None:
+        cost_scenario = parse_scenario(cost_scenario)
     if input_class not in ("operator_supplied", "synthetic_fixture"):
         raise ValueError("invalid replay input classification")
     if not isinstance(events, list) or not events:
@@ -109,7 +113,7 @@ def replay(events, *, equity, catalog, sessions, policy, input_class="operator_s
                     ledger.set_pause(action == "pause")
             except ValueError as error:
                 rejected.append({"event": index, "reason": str(error)})
-        return {
+        report = {
             "نوع گزارش": "بازپخش آزمایشی آفلاین؛ همهٔ اجراها شبیه‌سازی‌شده‌اند",
             "ردهٔ ورودی": input_class,
             "پوشش شواهد واقعی": evidence_coverage(),
@@ -119,3 +123,6 @@ def replay(events, *, equity, catalog, sessions, policy, input_class="operator_s
             "هشدارها": monitor.incidents(),
             "رویدادهای ردشده": rejected,
         }
+        if cost_scenario is not None:
+            report["cost_scenario"] = from_replay_ledger(ledger, report, cost_scenario)
+        return report

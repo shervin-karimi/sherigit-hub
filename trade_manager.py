@@ -10,6 +10,7 @@ from paper_limits import BotPolicy
 from paper_monitor import PaperMonitor
 from paper_quotes import load_catalog
 from paper_replay import replay
+from paper_replay_costs import parse_scenario
 from paper_trading import DB_PATH as PAPER_DB_PATH, PaperTrading
 from shadow_schedule import load_calendar
 
@@ -277,8 +278,11 @@ def run_paper(args):
         policy = BotPolicy.parse(json.loads(args.policy.read_text(encoding="utf-8"))) if args.policy else None
         ledger = PaperTrading(args.db, catalog=catalog, sessions=sessions, policy=policy)
         if args.action == "replay":
+            cost_scenario = (parse_scenario(json.loads(args.cost_scenario.read_text(encoding="utf-8")))
+                             if args.cost_scenario is not None else None)
             result = replay(json.loads(args.events.read_text(encoding="utf-8")), equity=args.equity,
-                            catalog=catalog, sessions=sessions, policy=policy, input_class=args.input_class)
+                            catalog=catalog, sessions=sessions, policy=policy, input_class=args.input_class,
+                            cost_scenario=cost_scenario)
         elif args.action == "init":
             ledger.initialize(args.equity, args.stop_bps)
             result = ledger.status()
@@ -348,6 +352,8 @@ def add_paper_commands(commands):
     historical.add_argument("--events", type=Path, required=True)
     historical.add_argument("--calendar", type=Path, required=True)
     historical.add_argument("--equity", type=int, required=True)
+    historical.add_argument("--cost-scenario", type=Path,
+                            help="سناریوی اختیاری پژوهشی کارمزد و لغزش (bps)؛ جدا از دفتر")
     historical.add_argument("--input-class", choices=("operator_supplied", "synthetic_fixture"),
                             default="operator_supplied")
     paper.set_defaults(func=run_paper)

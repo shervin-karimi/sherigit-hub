@@ -278,3 +278,58 @@ The three TSETMC diagnostic scripts run their requests only when executed
 directly. Test discovery imports them without contacting TSETMC. The
 sensitivity test uses in-memory data. Run `sensitivity_test.py PATH` only
 when intentionally analyzing a separately generated research file.
+
+## Optional hypothetical replay costs (research only)
+
+The default replay output and ledger decisions are unchanged. To add a
+post-replay cost scenario, create a local JSON file (all four integer fields
+are explicit; 1 bps = 0.01%, range 0–10000). These values are **synthetic**
+examples, not Iranian exchange tariffs:
+
+```json
+{
+  "buy_fee_bps": 10,
+  "sell_fee_bps": 10,
+  "buy_slippage_bps": 5,
+  "sell_slippage_bps": 5
+}
+```
+
+Use the same disposable replay input files:
+
+```sh
+python -B trade_manager.py paper --catalog catalog.json --policy policy.json \
+  replay --calendar sessions.json --events events.json --equity 100000 \
+  --input-class synthetic_fixture --cost-scenario costs.json
+```
+
+Omit the optional flag to reproduce the original report. Use the appropriate
+input classification; this feature does not authenticate operator-supplied
+data. It adds a `cost_scenario` section, never modifies the ledger or the
+original replay reports. All amounts are rials; fees and slippage are
+separate, hypothetical charges on the accepted ask/bid order notionals,
+rounded up to one rial per charge per accepted order. No actual tariff,
+tax beyond the assumptions, or depth/market-impact prediction is provided.
+The method does not reprice fills or rerun cash/risk decisions with costs.
+
+- The original gross realized PnL already includes the bid/ask spread. The
+  report attributes the spread versus each fill's contemporaneous midpoint
+  (exact decimal strings in half-rial increments); **do not deduct it
+  again**. Distinct partial exits use their own saved quotes.
+- Entry fees/slippage are allocated proportionally to the sold quantity,
+  rounded down for the realized share; the residual remains with open
+  units. Exit charges use each accepted exit. Rejected events and exact
+  order retries do not incur charges.
+- `realized_net_pnl_rial` subtracts realized fees and slippage only. Pending
+  entry costs are shown separately but are included in
+  `scenario_cash_rial`, which is merely the original replay cash less all
+  hypothetical charges. It is not a balance usable by the engine.
+- Unclosed or settlement-review positions do not receive an invented
+  liquidation value. Portfolio net PnL is null until all positions close.
+  Inconsistent accepted-fill evidence or unreconciled account totals fail
+  the report rather than inventing a result.
+
+The synthetic lifecycle regression has 40 rials gross realized PnL; the
+example rates reduce it to 24 rials realized net (16 rials realized
+charges), with 2 rials pending entry charges for the unresolved position.
+This is an arithmetic check, not a claim about actual returns.
