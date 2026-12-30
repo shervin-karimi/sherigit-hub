@@ -62,7 +62,7 @@ JALALI_MONTHS = ("فروردین", "اردیبهشت", "خرداد", "تیر", "
 # based attribution. This intentionally does not interpret their values.
 TABLE_DETAIL = re.compile(
     r"(?:[0-9]{1,12}(?:[٬,][0-9]{3})*(?:\s+(?:سهم|واحد))?\s+"
-    r"(?:اندازه قرارداد|اندازه هر قرارداد)|"
+    r"(?:اندازه قرارداد|اندازه هر قرارداد)(?:\s*(?:\(\s*(?:سهم|واحد)\s*\)|\)\s*(?:سهم|واحد)\s*\())?|"
     r"(?:اروپایی|آمریکایی)\s+(?:سبک اعمال|نوع اعمال)|"
     r"(?:خرید|فروش|خرید و فروش)\s+نوع اختیار معامله)")
 FUND_LAUNCH_PREFIX = re.compile(
@@ -257,7 +257,7 @@ def fund_launch_scope(first, symbol, series):
     for line in first[starts[0]:]:
         if title and (line.endswith((SYMBOL_LABEL, PERIOD_LABEL, "نام صندوق",
                                      "نام صندوق سرمایه گذاری"))
-                      or line.startswith(("به اطلاع", "به آگاهی"))):
+                      or line.startswith(("به اطلاع", "به اطالع", "به آگاهی"))):
             break
         if len(title) == 3:
             return None
@@ -350,12 +350,14 @@ def extract_clues(text, count):
                         malformed = True
                     else:
                         symbols.append(symbol)
-            # The known launch title itself contains the period-label words;
-            # elsewhere an unparseable occurrence may be a damaged row or
-            # prose, neither of which establishes complete series coverage.
+            # A row-shaped occurrence that cannot be parsed is ambiguous.
+            # Ordinary explanatory prose in real notices also contains the
+            # words "trading period"; it is not an additional table row.
             launch_title_line = (page_number == 1 and line.count(PERIOD_LABEL) == 1
                                  and line.startswith("اطلاعیه آغاز دوره معاملاتی"))
-            if PERIOD_LABEL in line and not launch_title_line:
+            if (PERIOD_LABEL in line and not launch_title_line
+                    and (line.startswith(PERIOD_LABEL) or line.endswith(PERIOD_LABEL)
+                         or re.match(r"^(?:[0-9]{4}[/.-]|\?+|نامشخص(?:\s|$)|نامعلوم(?:\s|$))", line))):
                 match = PERIOD_ROW.fullmatch(line)
                 if match and all(jalali_shape(d) for d in match.groups()) and match[1] <= match[2]:
                     periods.append(match.groups())

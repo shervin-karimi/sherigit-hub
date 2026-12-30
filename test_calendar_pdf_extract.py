@@ -366,6 +366,36 @@ class ExtractionTests(unittest.TestCase):
             self.assertFalse(result["hours_rows"][0]["scope_heading_match"])
             self.assertNotEqual(result["classification"], "REGULAR_RULE_CANDIDATE")
 
+    def test_observed_fund_layout_preserves_both_series_and_hours(self):
+        title = HEADER.rstrip() + (
+            "\nسرمایه گذاری امتیاز اول (امتیاز) در سررسیدهای بهمن ماه و اسفند ماه سال 1405\n"
+            "به اطالع متقاضیان محترم میرساند\n")
+        heading = ("سایر مشخصات نمادهای قراردادهای اختیار معامله خرید و فروش "
+                   "واحدهای سرمایه گذاری صندوق سرمایه گذاری امتیاز اول در سررسیدهای "
+                   "بهمن ماه و اسفند ماه سال 1405به شرح جدول زیر میباشد:\n")
+        footnote = "* منظور از نحوه درج ،حداقل تعداد قراردادها طی دوره معاملاتی است\n"
+        explanatory = ".1پس از پایان دوره معاملاتی قراردادهای اختیار معامله ،اطلاعات تکمیلی\n"
+        text = (title + SERIES_A + "\f" + SERIES_B + footnote + "\f" + heading
+                + "1,000 اندازه قرارداد (واحد)\n" + HOURS + "\f" + explanatory + "\f")
+        result = app.extract_clues(text, 4)
+        self.assertEqual(result["classification"], "REGULAR_RULE_CANDIDATE")
+        self.assertEqual(len(result["series_candidates"]), 2)
+        self.assertEqual(result["hours_rows"][0]["ranges"], ["09:00-12:30"])
+        self.assertTrue(result["hours_rows"][0]["scope_heading_match"])
+
+    def test_observed_stock_layout_preserves_clues_but_lossy_review(self):
+        footnote = "* منظور از نحوه درج ،حداقل تعداد قراردادها طی دوره معاملاتی است\n"
+        explanatory = ".1پس از پایان دوره معاملاتی قراردادهای اختیار معامله ،اطلاعات تکمیلی\n"
+        text = (STOCK_TITLE + STOCK_SERIES + footnote + "\f" + STOCK_SCOPE
+                + "1,675 اندازه قرارداد )سهم(\n" + STOCK_HOURS + "\f"
+                + explanatory + "متن\ufffd\f")
+        result = app.extract_clues(text, 3)
+        self.assertEqual(result["classification"], "PARTIAL_OR_AMBIGUOUS_CLUES")
+        self.assertEqual(result["reasons"], ["LOSSY_TEXT_REVIEW_REQUIRED"])
+        self.assertEqual(len(result["series_candidates"]), 1)
+        self.assertEqual(result["hours_rows"][0]["ranges"], ["09:00-12:30"])
+        self.assertTrue(result["hours_rows"][0]["scope_heading_match"])
+
     def test_unrelated_section_cannot_inherit_preceding_heading(self):
         for other in ("جدول زمان معامله برای قراردادهای دیگر\n",
                       "اطلاعات بازار سهام دیگر\n",
