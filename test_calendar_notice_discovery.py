@@ -114,6 +114,114 @@ class DiscoveryTests(unittest.TestCase):
         self.assertNotIn("SECRET", str(r))
         self.assertNotIn("secret-folder", str(r))
 
+    def test_filtered_public_archive_route_is_review_only(self):
+        href = "/Market/All-Messages.aspx?page=2&amp;typeid=1"
+        r = self.parse(anchor(href, "آرشیو اطلاعیه ها")
+                       + anchor(attachment(26213), "اختیار معامله"))
+        self.assertEqual(r["link_count"], 1)
+        self.assertEqual(r["links"][0]["notice_file_id"], 26213)
+        self.assertEqual(r["filtered_relevant_links"], 1)
+        item = r["filtered_link_diagnostics"][0]
+        self.assertEqual(item["review_only_url"],
+                         "https://www.ifb.ir/Market/All-Messages.aspx?page=2&typeid=1")
+        self.assertEqual(item["path_shape"], "/market/all-messages.aspx?{query}")
+        self.assertEqual(item["reason"], "QUERY_FILTERED")
+        self.assertTrue(item["archive_label"])
+        self.assertTrue(item["manual_review"])
+        self.assertEqual(item["count"], 1)
+
+    def test_diagnostics_never_export_unrecognized_components_or_labels(self):
+        links = (
+            ("/private/SUPERSECRET?token=SECRET1", "آرشیو PRIVATE_LABEL"),
+            ("/Market/All-Messages.aspx?token=SECRET2", "آرشیو"),
+            ("https://other.example/News/SECRET3", "آرشیو"),
+            ("/News/%53ECRET4", "آرشیو"),
+            ("/اخبار/نامخصوصی", "آرشیو"),
+            ("/News/List.aspx#SECRET5", "آرشیو"),
+            ("/../News/SECRET6", "آرشیو"),
+            ("https://user:SECRET7@www.ifb.ir/News", "آرشیو"),
+        )
+        r = self.parse("".join(anchor(href, label) for href, label in links))
+        self.assertEqual(r["filtered_relevant_links"], len(links))
+        self.assertEqual(r["link_count"], 0)
+        output = json.dumps(r, ensure_ascii=False)
+        for value in ("SUPERSECRET", "SECRET1", "SECRET2", "SECRET3", "SECRET4",
+                      "SECRET5", "SECRET6", "SECRET7", "PRIVATE_LABEL",
+                      "other.example", "نامخصوصی"):
+            self.assertNotIn(value, output)
+        self.assertTrue(all(item["review_only_url"] is None
+                            for item in r["filtered_link_diagnostics"]))
+        shapes = {item["path_shape"] for item in r["filtered_link_diagnostics"]}
+        self.assertIn("/news/{encoded}", shapes)
+        self.assertIn("/{unicode}/{unicode}", shapes)
+
+    def test_review_query_and_attachment_filters_are_not_weakened(self):
+        for href in ("/News/List.aspx?page=1&amp;PAGE=2",
+                     "/News/List.aspx?type=private",
+                     "/News/List.aspx?page=123456789",
+                     "/News/List.aspx?page=1&amp;id=2&amp;sectionid=3&amp;typeid=4",
+                     attachment(1) + "&amp;token=SECRET",
+                     app.ATTACHMENT + "?id=1"):
+            with self.subTest(href=href):
+                r = self.parse(anchor(href, "آرشیو اطلاعیه ها"))
+                self.assertEqual(r["link_count"], 0)
+                self.assertEqual(r["filtered_relevant_links"], 1)
+                self.assertIsNone(r["filtered_link_diagnostics"][0]["review_only_url"])
+
+    def test_diagnostics_group_counts_and_label_references(self):
+        url = "/Market/All-Messages.aspx?page=1"
+        r = self.parse(anchor(url, "آرشیو") * 2
+                       + anchor(url, "اطلاعیه 12153/الف/05"))
+        self.assertEqual(r["filtered_relevant_links"], 3)
+        items = r["filtered_link_diagnostics"]
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0]["label_references"], ["12153/الف/05"])
+        self.assertEqual(items[0]["count"], 1)
+        self.assertEqual(items[1]["label_references"], [])
+        self.assertEqual(items[1]["count"], 2)
+
+    def test_diagnostics_output_limit_prioritizes_exact_reference(self):
+        body = "".join(anchor(f"/Market/All-Messages.aspx?page={i}", "آرشیو")
+                       for i in range(1, 9))
+        with patch.object(app, "MAX_FILTERED_GROUPS", 2):
+            r = self.parse(body + anchor("/Market/All-Messages.aspx?page=99",
+                                         "اطلاعیه 12153/الف/05"))
+        self.assertEqual(r["filtered_relevant_links"], 9)
+        self.assertTrue(r["filtered_link_diagnostics_truncated"])
+        self.assertEqual(len(r["filtered_link_diagnostics"]), 2)
+        self.assertEqual(r["filtered_link_diagnostics"][0]["label_references"], ["12153/الف/05"])
+
+    def test_base_relative_diagnostic_never_resolves_against_unknown_base(self):
+        href = "/Market/All-Messages.aspx?page=2"
+        r = self.parse('<base href="https://other.example/">'
+                       + anchor(href, "آرشیو")
+                       + anchor("https://www.ifb.ir" + href, "آرشیو"))
+        items = r["filtered_link_diagnostics"]
+        self.assertEqual(r["filtered_relevant_links"], 2)
+        relative = next(item for item in items if item["reason"] == "BASE_RELATIVE")
+        self.assertIsNone(relative["review_only_url"])
+        self.assertIsNone(relative["path_shape"])
+        self.assertNotIn("other.example", str(r))
+
+    def test_review_only_routes_never_trigger_downloads(self):
+        body = anchor("/Market/All-Messages.aspx?page=2", "آرشیو معاملات اختیار معامله")
+        self.response.read.side_effect = [html("بورس تهران", body),
+                                          html("فرابورس ایران", body)]
+        r = app.report(self.root)
+        self.assertEqual(r["download_candidates"], 0)
+        self.assertEqual(r["attempted_downloads"], 0)
+        self.assertEqual(self.conn.request.call_count, 2)
+        self.assertTrue(all(call.args == ("GET", "/") for call in self.conn.request.call_args_list))
+        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertTrue(all(row["filtered_link_diagnostics"][0]["review_only_url"]
+                            for row in r["homepage_checks"]))
+
+    def test_restricted_page_never_exports_diagnostics(self):
+        r = self.parse("دسترسی ممنوع" + anchor("/Market/All-Messages.aspx?page=2", "آرشیو"))
+        self.assertEqual(r["filtered_relevant_links"], 0)
+        self.assertEqual(r["filtered_link_diagnostics"], [])
+        self.assertFalse(r["filtered_link_diagnostics_truncated"])
+
     def test_reject_unsafe_urls(self):
         for href in (
             "https://evil.example" + attachment(1), "//127.0.0.1" + attachment(1),

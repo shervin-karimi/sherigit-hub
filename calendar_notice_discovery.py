@@ -28,6 +28,7 @@ import calendar_source_check as base
 HOME = (("tse", 0, "https://www.tse.ir/"), ("ifb", 1, "https://www.ifb.ir/"))
 ATTACHMENT = "/GetFiles/GetAnnouncmentFile.aspx"
 MAX_LINKS = 32
+MAX_FILTERED_GROUPS = 16
 MAX_DOWNLOADS = 6
 MAX_HTML = 1024 * 1024
 MAX_ANCHORS = 2048
@@ -35,11 +36,25 @@ MAX_NODES = 30000
 MAX_TEXT = 256000
 ARCHIVE_LABEL = re.compile(r"آرشیو|بایگانی|(?:همه|تمام|کلیه|فهرست|لیست) (?:اطلاعیه|اخبار)|"
                            r"اطلاعیه ها|\b(?:archive|all notices|all announcements)\b")
-# Unknown paths are not returned or followed, even if the label sounds relevant.
+# Unknown paths are not accepted or followed, even if the label sounds relevant.
 ARCHIVE_PART = re.compile(
     r"(?:(?:all|market|public|trading|exchange|list|archive|news|notice|notices|"
     r"announcement|announcements|announcment|announcments|report|reports|fa|en|"
     r"details?|index){1,5})(?:\.(?:aspx|html?))?", re.I)
+# A separate, review-only vocabulary describes observed public routes. It
+# never participates in observed_url(), fetch() or attachment eligibility.
+REVIEW_WORD = (
+    r"(?:archive|all|market|public|trading|exchange|list|news|notice|notices|"
+    r"announcement|announcements|announcment|announcments|messages?|supervisor|"
+    r"operations?|reports?|calendar|schedule|hours|options?|derivatives?|"
+    r"details?|categories|category|section|pages?|index|search|get|view|show|"
+    r"display|fa|en)")
+REVIEW_PART = re.compile(REVIEW_WORD + r"(?:[-_]?" + REVIEW_WORD
+                         + r"){0,5}(?:\.(?:aspx|html?))?", re.I)
+REVIEW_SIGNAL = re.compile(r"archive|news|notice|announc|message|supervisor|"
+                           r"operation|calendar|schedule|hours", re.I)
+REVIEW_QUERY = re.compile(r"(page|pageno|pageindex|categoryid|type|typeid|"
+                          r"sectionid|marketid|id)=([0-9]{1,8})", re.I)
 STRONG = frozenset({"OPTIONS_NOTICE_CANDIDATE", "TRADING_HOURS_CANDIDATE",
                     "HOLIDAY_CANDIDATE", "SUSPENSION_CANDIDATE",
                     "REOPENING_CANDIDATE", "AMENDMENT_CANDIDATE",
@@ -158,7 +173,80 @@ def observed_url(origin, href):
     return ("archive", url.geturl(), None)
 
 
+def review_query(query):
+    """Only a few distinct, numeric public navigation keys; never raw secrets."""
+    if not query:
+        return True
+    fields = query.split("&")
+    matches = [REVIEW_QUERY.fullmatch(field) for field in fields]
+    return (1 <= len(fields) <= 3 and all(matches)
+            and len({match[1].lower() for match in matches}) == len(fields))
+
+
+def filtered_reference(origin, href, base_relative=False):
+    """Describe rejected references without exposing unknown path/query values.
+
+    An exact URL is returned only for a bounded, same-exchange public route
+    using the review vocabulary. It is a diagnostic, not a fetch candidate.
+    """
+    def result(reason, shape=None, url=None):
+        return {"reason": reason, "path_shape": shape, "review_only_url": url}
+
+    if base_relative:
+        return result("BASE_RELATIVE")
+    if not href:
+        return result("NO_STATIC_HREF")
+    if (type(href) is not str or len(href) > 512
+            or re.search(r"[\s\\@;\x00-\x1f\x7f]", href)):
+        return result("UNSAFE_REFERENCE")
+    if href.startswith("#"):
+        return result("FRAGMENT_ONLY")
+    try:
+        raw = urlsplit(href)
+        if any(part in (".", "..") for part in raw.path.split("/")):
+            return result("UNSAFE_PATH")
+        target = urlsplit(urljoin(origin, href))
+    except ValueError:
+        return result("UNSAFE_REFERENCE")
+    site = urlsplit(origin).hostname
+    if target.scheme != "https" or target.netloc not in {site, site.removeprefix("www.")}:
+        return result("OTHER_HOST_OR_SCHEME")
+    if "#" in href:
+        return result("FRAGMENT_FILTERED")
+    parts = target.path.strip("/").split("/")
+    shape = []
+    safe_parts = []
+    for part in parts[:6]:
+        if part.isascii() and len(part) <= 64 and REVIEW_PART.fullmatch(part):
+            shape.append(part.lower())
+            safe_parts.append(True)
+        elif re.fullmatch(r"[0-9]{1,8}", part):
+            shape.append("{number}")
+            safe_parts.append(True)
+        else:
+            shape.append("{encoded}" if "%" in part else
+                         "{unicode}" if not part.isascii() else "{other}")
+            safe_parts.append(False)
+    if len(parts) > 6:
+        shape.append("{more}")
+    description = "/" + "/".join(shape) + ("?{query}" if target.query else "")
+    if target.path == ATTACHMENT:
+        # Do not republish rejected variants of the attachment endpoint.
+        return result("ATTACHMENT_FILTERED", description)
+    if (not 1 <= len(parts) <= 4 or "//" in target.path
+            or not all(safe_parts) or not any(REVIEW_SIGNAL.search(part) for part in parts)):
+        return result("PATH_FILTERED", description)
+    if not review_query(target.query):
+        return result("QUERY_FILTERED", description)
+    # All URL components are now public-vocabulary or short numeric fields.
+    # This exact observed route is *never* used as a network destination.
+    return result("QUERY_FILTERED" if target.query else "PATH_FILTERED",
+                  description, target.geturl())
+
+
 def discover_html(index, origin, body, row):
+    row["filtered_link_diagnostics"] = []
+    row["filtered_link_diagnostics_truncated"] = False
     page = DiscoveryPage()
     page.feed(body.decode("utf-8-sig"))
     page.close()
@@ -174,7 +262,7 @@ def discover_html(index, origin, body, row):
     if (page.refresh or page.limited or not page.closed_html
             or row["document"] != "EXPECTED_HTML"):
         return
-    found = {}
+    found, filtered = {}, {}
     for href, parts in page.anchors:
         label = analysis.normalize(" ".join(parts))
         # References are taken ONLY from the label of this individual link.
@@ -182,12 +270,18 @@ def discover_html(index, origin, body, row):
         archive = bool(ARCHIVE_LABEL.search(label))
         if not topics and not refs and not archive:
             continue
-        if page.has_base and not (href or "").startswith("https://"):
-            row["filtered_relevant_links"] += 1
-            continue
-        parsed = observed_url(origin, href)
+        base_relative = page.has_base and not (href or "").startswith("https://")
+        parsed = None if base_relative else observed_url(origin, href)
         if parsed is None:
             row["filtered_relevant_links"] += 1
+            detail = filtered_reference(origin, href, base_relative)
+            key = (detail["reason"], detail["path_shape"], detail["review_only_url"],
+                   archive, tuple(sorted(topics)), tuple(sorted(refs)))
+            if key not in filtered:
+                filtered[key] = {**detail, "archive_label": archive,
+                                 "topics": sorted(topics), "label_references": sorted(refs),
+                                 "count": 0, "manual_review": True}
+            filtered[key]["count"] += 1
             continue
         kind, url, number = parsed
         if kind == "archive" and not (archive or "MARKET_NOTICE_CANDIDATE" in topics):
@@ -210,6 +304,13 @@ def discover_html(index, origin, body, row):
     row["links"] = items[:MAX_LINKS]
     if len(items) > MAX_LINKS:
         row["reasons"].append("OUTPUT_LINK_LIMIT")
+    diagnostics = sorted(
+        filtered.values(),
+        key=lambda x: (not x["label_references"], not x["archive_label"],
+                       not x["review_only_url"], x["reason"], x["path_shape"] or "",
+                       x["review_only_url"] or "", x["topics"], x["label_references"]))
+    row["filtered_link_diagnostics"] = diagnostics[:MAX_FILTERED_GROUPS]
+    row["filtered_link_diagnostics_truncated"] = len(diagnostics) > MAX_FILTERED_GROUPS
 
 
 def read_html(response, row, index, url):
@@ -328,7 +429,9 @@ def report(directory=None, baseline=None):
     pages, attachments = [], []
     for name, index, url in HOME:
         row = dict(**analysis.FLAGS, origin=name, url=url, links=[], link_count=0,
-                   filtered_relevant_links=0, script_present=False, manual_review=True)
+                   filtered_relevant_links=0, filtered_link_diagnostics=[],
+                   filtered_link_diagnostics_truncated=False,
+                   script_present=False, manual_review=True)
         pages.append(fetch(url, row, lambda response, row: read_html(response, row, index, url)))
     candidates = [i for row in pages if row["tls"] == "VALIDATED" and row["http_status"] == 200
                   and row["hash_complete"] is True and row["document"] == "EXPECTED_HTML"
